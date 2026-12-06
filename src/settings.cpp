@@ -1,0 +1,56 @@
+#include "settings.h"
+#include <Preferences.h>
+#include <time.h>
+
+Settings settings;
+
+const TimeZoneOption TIMEZONES[] = {
+    {"US Eastern",        "EST5EDT,M3.2.0,M11.1.0"},
+    {"US Central",        "CST6CDT,M3.2.0,M11.1.0"},
+    {"US Mountain",       "MST7MDT,M3.2.0,M11.1.0"},
+    {"US Arizona",        "MST7"},
+    {"US Pacific",        "PST8PDT,M3.2.0,M11.1.0"},
+    {"US Alaska",         "AKST9AKDT,M3.2.0,M11.1.0"},
+    {"US Hawaii",         "HST10"},
+    {"UK",                "GMT0BST,M3.5.0/1,M10.5.0"},
+    {"Central Europe",    "CET-1CEST,M3.5.0,M10.5.0/3"},
+    {"Australia East",    "AEST-10AEDT,M10.1.0,M4.1.0/3"},
+};
+const int TIMEZONE_COUNT = sizeof(TIMEZONES) / sizeof(TIMEZONES[0]);
+
+static Preferences prefs;
+
+void settingsLoad() {
+    prefs.begin("f1disp", true);
+    settings.driverNumber = prefs.getInt("driver", 0);
+    prefs.getString("owner", settings.ownerName, sizeof(settings.ownerName));
+    settings.tzIndex = prefs.getInt("tz", 0);
+    settings.useMph = prefs.getBool("mph", true);
+    settings.replayMode = prefs.getBool("replay", false);
+    settings.autoUpdate = prefs.getBool("autoupd", true);
+    settings.brightness = prefs.getInt("bright", 100);
+    prefs.getString("of1u", settings.openf1User, sizeof(settings.openf1User));
+    prefs.getString("of1p", settings.openf1Pass, sizeof(settings.openf1Pass));
+    prefs.end();
+    if (settings.tzIndex < 0 || settings.tzIndex >= TIMEZONE_COUNT) settings.tzIndex = 0;
+    settings.brightness = constrain(settings.brightness, 10, 100);
+}
+
+void settingsSave() {
+    prefs.begin("f1disp", false);
+    prefs.putInt("driver", settings.driverNumber);
+    prefs.putString("owner", settings.ownerName);
+    prefs.putInt("tz", settings.tzIndex);
+    prefs.putBool("mph", settings.useMph);
+    prefs.putBool("replay", settings.replayMode);
+    prefs.putBool("autoupd", settings.autoUpdate);
+    prefs.putInt("bright", settings.brightness);
+    prefs.putString("of1u", settings.openf1User);
+    prefs.putString("of1p", settings.openf1Pass);
+    prefs.end();
+}
+
+void applyTimeZone() {
+    setenv("TZ", TIMEZONES[settings.tzIndex].posix, 1);
+    tzset();
+}

@@ -1,0 +1,748 @@
+#include "f1data.h"
+#include "app_state.h"
+#include "settings.h"
+#include "net.h"
+#include "ota.h"
+#include "timeutil.h"
+#include <WiFi.h>
+
+static const char *JOLPICA = "https://api.jolpi.ca/ergast/f1";
+static const char *OPENF1 = "https://api.openf1.org/v1";
+
+struct Feed { const char *name; const char *url; };
+static const Feed FEEDS[] = {
+    {"F1.com", "https://www.formula1.com/en/latest/all.xml"},
+    {"Autosport", "https://www.autosport.com/rss/f1/news/"},
+};
+
+static int g_season = 0;   // season the standings came from
+
+// ---------------------------------------------------------------- helpers
+
+static void copyStr(char *dst, size_t n, const char *src) { strlcpy(dst, src ? src : "", n); }
+
+static void shortRaceName(char *dst, size_t n, const char *raceName) {
+    String s(raceName ? raceName : "");
+    s.replace("Grand Prix", "GP");
+    copyStr(dst, n, s.c_str());
+}
+
+const DriverEntry *findDriver(int number) {
+    for (int i = 0; i < app.driverCount; i++)
+        if (app.drivers[i].number == number) return &app.drivers[i];
+    return nullptr;
+}
+
+static int currentYear() {
+    time_t now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    return tm.tm_year + 1900;
+}
+
+// ---------------------------------------------------------------- Jolpica: drivers + standings
+
+static bool fetchStandings(int season, int &gotSeason) {
+    JsonDocument filter;
+    auto st = filter["MRData"]["StandingsTable"];
+    st["season"] = true;
+    auto ds = st["StandingsLists"][0]["DriverStandings"][0];
+    ds["position"] = true; ds["points"] = true; ds["wins"] = true;
+    auto d = ds["Driver"];
+    d["driverId"] = true; d["permanentNumber"] = true; d["code"] = true;
+    d["givenName"] = true; d["familyName"] = true; d["nationality"] = true;
+    ds["Constructors"][0]["constructorId"] = true;
+    ds["Constructors"][0]["name"] = true;
+
+    JsonDocument doc(PsramAllocator::instance());
+    String url = String(JOLPICA) + "/" + (season ? String(season) : String("current")) + "/driverStandings.json?limit=40";
+    if (httpGetJson(url, doc, &filter) != 200) return false;
+
+    JsonArray list = doc["MRData"]["StandingsTable"]["StandingsLists"][0]["DriverStandings"];
+    if (list.isNull() || list.size() == 0) return false;
+    gotSeason = atoi(doc["MRData"]["StandingsTable"]["season"] | "0");
+
+    Lock l;
+    app.driverCount = 0;
+    for (JsonObject e : list) {
+        if (app.driverCount >= MAX_DRIVERS) break;
+        DriverEntry &de = app.drivers[app.driverCount++];
+        JsonObject drv = e["Driver"];
+        copyStr(de.id, sizeof(de.id), drv["driverId"]);
+        de.number = atoi(drv["permanentNumber"] | "0");
+        copyStr(de.code, sizeof(de.code), drv["code"]);
+        copyStr(de.first, sizeof(de.first), drv["givenName"]);
+        copyStr(de.last, sizeof(de.last), drv["familyName"]);
+        copyStr(de.country, sizeof(de.country), drv["nationality"]);
+        JsonArray cons = e["Constructors"];
+        JsonObject c = cons.size() ? cons[cons.size() - 1].as<JsonObject>() : JsonObject();
+        copyStr(de.team, sizeof(de.team), c["name"]);
+        copyStr(de.teamId, sizeof(de.teamId), c["constructorId"]);
+        de.champPos = atoi(e["position"] | "0");
+        de.points = atof(e["points"] | "0");
+        de.wins = atoi(e["wins"] | "0");
+    }
+    app.driversVersion++;
+    app.statusVersion++;
+    return true;
+}
+
+static bool fetchDrivers() {
+    int got = 0;
+    // Between seasons "current" can be a new year with no standings yet; fall back a year.
+    if (fetchStandings(0, got) || fetchStandings(currentYear() - 1, got)) {
+        g_season = got;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Jolpica: last race result
+
+static bool fetchLastRace() {
+    if (!g_season || !settings.driverNumber) return false;
+    JsonDocument filter;
+    auto race = filter["MRData"]["RaceTable"]["Races"][0];
+    race["raceName"] = true; race["date"] = true; race["time"] = true;
+    auto r = race["Results"][0];
+    r["number"] = true; r["position"] = true; r["positionText"] = true; r["grid"] = true;
+    r["status"] = true; r["Time"]["time"] = true; r["Driver"]["code"] = true;
+
+    JsonDocument doc(PsramAllocator::instance());
+    String url = String(JOLPICA) + "/" + g_season + "/last/results.json";
+    if (httpGetJson(url, doc, &filter) != 200) return false;
+    JsonObject rc = doc["MRData"]["RaceTable"]["Races"][0];
+    if (rc.isNull()) return false;
+
+    char code[4] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) copyStr(code, sizeof(code), d->code);
+    }
+    JsonObject mine;
+    for (JsonObject res : rc["Results"].as<JsonArray>()) {
+        if (atoi(res["number"] | "0") == settings.driverNumber || (code[0] && strcmp(res["Driver"]["code"] | "", code) == 0)) {
+            mine = res;
+            break;
+        }
+    }
+
+    Lock l;
+    StatusData &s = app.status;
+    char shortName[40];
+    shortRaceName(shortName, sizeof(shortName), rc["raceName"]);
+    copyStr(s.lastRaceName, sizeof(s.lastRaceName), shortName);
+    s.lastRaceTime = parseIsoUtc(rc["date"], rc["time"] | "14:00:00Z");
+    if (mine.isNull()) {
+        copyStr(s.lastRaceResult, sizeof(s.lastRaceResult), "—");
+        snprintf(s.lastRaceDetail, sizeof(s.lastRaceDetail), "%s", shortName);
+        s.lastRaceWin = false;
+    } else {
+        const char *pt = mine["positionText"] | "";
+        int pos = atoi(mine["position"] | "0");
+        int grid = atoi(mine["grid"] | "0");
+        bool classified = isdigit((unsigned char)pt[0]);
+        if (classified) snprintf(s.lastRaceResult, sizeof(s.lastRaceResult), "P%d", pos);
+        else copyStr(s.lastRaceResult, sizeof(s.lastRaceResult), pt[0] == 'D' ? "DSQ" : "DNF");
+        s.lastRaceWin = classified && pos == 1;
+        const char *gap = mine["Time"]["time"] | "";
+        if (s.lastRaceWin) snprintf(s.lastRaceDetail, sizeof(s.lastRaceDetail), "%s · from P%d", shortName, grid);
+        else if (gap[0] == '+') snprintf(s.lastRaceDetail, sizeof(s.lastRaceDetail), "%s · %ss", shortName, gap);
+        else snprintf(s.lastRaceDetail, sizeof(s.lastRaceDetail), "%s · %s", shortName, (const char *)(mine["status"] | ""));
+    }
+    s.valid = true;
+    s.updatedAt = time(nullptr);
+    app.statusVersion++;
+    return true;
+}
+
+// ---------------------------------------------------------------- Jolpica: next race
+
+static bool findNextRace(int season, char *name, size_t n, time_t &when) {
+    JsonDocument filter;
+    auto race = filter["MRData"]["RaceTable"]["Races"][0];
+    race["raceName"] = true; race["date"] = true; race["time"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    if (httpGetJson(String(JOLPICA) + "/" + season + ".json?limit=40", doc, &filter) != 200) return false;
+    time_t now = time(nullptr);
+    for (JsonObject r : doc["MRData"]["RaceTable"]["Races"].as<JsonArray>()) {
+        time_t t = parseIsoUtc(r["date"], r["time"] | "14:00:00Z");
+        if (t > now - 3 * 3600) {   // still "next" until about 3 h after the start
+            shortRaceName(name, n, r["raceName"]);
+            when = t;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fetchSchedule() {
+    if (!g_season) return false;
+    char name[48] = "";
+    time_t when = 0;
+    bool finished = false;
+    if (!findNextRace(g_season, name, sizeof(name), when)) {
+        finished = true;
+        if (!findNextRace(g_season + 1, name, sizeof(name), when)) {
+            snprintf(name, sizeof(name), "%d season opener", g_season + 1);
+            when = 0;
+        }
+    }
+    Lock l;
+    copyStr(app.status.nextRaceName, sizeof(app.status.nextRaceName), name);
+    app.status.nextRaceTime = when;
+    app.status.seasonFinished = finished;
+    app.statusVersion++;
+    return true;
+}
+
+// ---------------------------------------------------------------- RSS headlines
+
+struct RssItem { String title; time_t published; int feed; };
+
+static String decodeEntities(const String &in) {
+    String out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); i++) {
+        char c = in[i];
+        if (c != '&') { out += c; continue; }
+        int semi = in.indexOf(';', i);
+        if (semi < 0 || semi - i > 10) { out += c; continue; }
+        String ent = in.substring(i + 1, semi);
+        uint32_t cp = 0;
+        if (ent == "amp") cp = '&';
+        else if (ent == "lt") cp = '<';
+        else if (ent == "gt") cp = '>';
+        else if (ent == "quot") cp = '"';
+        else if (ent == "apos") cp = '\'';
+        else if (ent == "nbsp") cp = ' ';
+        else if (ent.startsWith("#x")) cp = strtoul(ent.c_str() + 2, nullptr, 16);
+        else if (ent.startsWith("#")) cp = strtoul(ent.c_str() + 1, nullptr, 10);
+        if (!cp) { out += c; continue; }
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+        else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+        i = semi;
+    }
+    out.trim();
+    return out;
+}
+
+// Tiny streaming RSS reader: pulls <title> and <pubDate> out of each <item>.
+class RssParser {
+public:
+    std::vector<RssItem> *items;
+    int feed;
+    size_t maxItems = 25;
+
+    bool feedChars(const char *p, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            step(p[i]);
+            if (items->size() >= maxItems) return false;
+        }
+        return true;
+    }
+
+private:
+    enum Mode { TEXT, TAG, CDATA, COMMENT } mode = TEXT;
+    enum Field { NONE, TITLE, DATE } field = NONE;
+    bool inItem = false;
+    String tag, text, curTitle;
+    time_t curDate = 0;
+    char tail[3] = {0, 0, 0};
+
+    void push(char c) { tail[0] = tail[1]; tail[1] = tail[2]; tail[2] = c; }
+    void addText(char c) { if (field != NONE && text.length() < 400) text += c; }
+
+    void step(char c) {
+        push(c);
+        switch (mode) {
+        case TEXT:
+            if (c == '<') { mode = TAG; tag = ""; }
+            else addText(c);
+            break;
+        case TAG:
+            if (c == '>') { mode = TEXT; handleTag(); break; }
+            if (tag.length() < 64) tag += c;
+            if (tag == "![CDATA[") { mode = CDATA; }
+            else if (tag == "!--") { mode = COMMENT; }
+            break;
+        case CDATA:
+            if (tail[0] == ']' && tail[1] == ']' && tail[2] == '>') {
+                if (text.length() >= 2) text.remove(text.length() - 2);
+                mode = TEXT;
+            } else addText(c);
+            break;
+        case COMMENT:
+            if (tail[0] == '-' && tail[1] == '-' && tail[2] == '>') mode = TEXT;
+            break;
+        }
+    }
+
+    void handleTag() {
+        bool closing = tag.startsWith("/");
+        String name = closing ? tag.substring(1) : tag;
+        int sp = name.indexOf(' ');
+        if (sp >= 0) name = name.substring(0, sp);
+        if (name.endsWith("/")) return;
+        if (name == "item" || name == "entry") {
+            if (!closing) { inItem = true; curTitle = ""; curDate = 0; }
+            else if (inItem) {
+                if (curTitle.length()) items->push_back({curTitle, curDate, feed});
+                inItem = false;
+            }
+            return;
+        }
+        if (!inItem) return;
+        if (name == "title" || name == "pubDate") {
+            if (!closing) { field = name == "title" ? TITLE : DATE; text = ""; }
+            else {
+                if (field == TITLE) curTitle = decodeEntities(text);
+                else if (field == DATE) curDate = parseRfc822(text.c_str());
+                field = NONE;
+            }
+        }
+    }
+};
+
+static bool containsNoCase(const String &hay, const char *needle) {
+    if (!needle || !*needle) return false;
+    String h = hay, n = needle;
+    h.toLowerCase();
+    n.toLowerCase();
+    return h.indexOf(n) >= 0;
+}
+
+static bool unwanted(const String &title) {
+    // Keep it kid-friendly: skip betting and odds pieces.
+    static const char *words[] = {"bet ", "betting", "bet builder", "odds", "wager", "predictions"};
+    for (auto w : words) if (containsNoCase(title, w)) return true;
+    return false;
+}
+
+static bool fetchNews() {
+    std::vector<RssItem> items;
+    for (int f = 0; f < (int)(sizeof(FEEDS) / sizeof(FEEDS[0])); f++) {
+        RssParser p;
+        p.items = &items;
+        p.feed = f;
+        p.maxItems = items.size() + 25;
+        httpGetStream(FEEDS[f].url, [&](const char *buf, size_t n) { return p.feedChars(buf, n); });
+    }
+    if (items.empty()) return false;
+
+    char last[32] = "", team[40] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) { copyStr(last, sizeof(last), d->last); copyStr(team, sizeof(team), d->team); }
+    }
+
+    // Driver stories first, then team stories, then everything else; newest first within each group.
+    std::vector<const RssItem *> pick;
+    auto addGroup = [&](int group) {
+        std::vector<const RssItem *> g;
+        for (auto &it : items) {
+            if (unwanted(it.title)) continue;
+            bool isDriver = containsNoCase(it.title, last);
+            bool isTeam = !isDriver && containsNoCase(it.title, team);
+            int itemGroup = isDriver ? 0 : isTeam ? 1 : 2;
+            if (itemGroup == group) g.push_back(&it);
+        }
+        std::stable_sort(g.begin(), g.end(), [](const RssItem *a, const RssItem *b) { return a->published > b->published; });
+        for (auto *it : g) {
+            if (pick.size() >= MAX_HEADLINES) return;
+            bool dup = false;
+            for (auto *q : pick) if (q->title == it->title) dup = true;
+            if (!dup) pick.push_back(it);
+        }
+    };
+    for (int g = 0; g < 3; g++) addGroup(g);
+
+    Lock l;
+    app.status.newsCount = pick.size();
+    for (size_t i = 0; i < pick.size(); i++) {
+        Headline &h = app.status.news[i];
+        copyStr(h.title, sizeof(h.title), pick[i]->title.c_str());
+        copyStr(h.source, sizeof(h.source), FEEDS[pick[i]->feed].name);
+        h.published = pick[i]->published;
+    }
+    app.status.updatedAt = time(nullptr);
+    app.statusVersion++;
+    return true;
+}
+
+// ---------------------------------------------------------------- OpenF1 (live + replay)
+
+// Free OpenF1 allows 30 requests/minute; stay under it.
+static uint32_t g_reqTimes[26];
+static int g_reqIdx = 0;
+static void openf1Throttle() {
+    uint32_t oldest = g_reqTimes[g_reqIdx];
+    if (oldest && millis() - oldest < 60000) delay(60000 - (millis() - oldest));
+    g_reqTimes[g_reqIdx] = millis();
+    g_reqIdx = (g_reqIdx + 1) % 26;
+    delay(350);   // and under 3 per second
+}
+
+static String g_token;
+static uint32_t g_tokenAt = 0;
+
+static const char *openf1Token() {
+    static uint32_t failedAt = 0;
+    if (!settings.openf1User[0]) return nullptr;
+    if (g_token.length() && millis() - g_tokenAt < 50 * 60 * 1000UL) return g_token.c_str();
+    if (failedAt && millis() - failedAt < 10 * 60 * 1000UL) return nullptr;   // bad login: don't hammer
+    failedAt = 0;
+    JsonDocument doc;
+    String body = "username=" + urlEncode(settings.openf1User) + "&password=" + urlEncode(settings.openf1Pass);
+    if (httpPostFormJson("https://api.openf1.org/token", body, doc) == 200) {
+        g_token = doc["access_token"] | "";
+        g_tokenAt = millis();
+    } else {
+        g_token = "";
+        failedAt = millis();
+    }
+    return g_token.length() ? g_token.c_str() : nullptr;
+}
+
+static int openf1Get(const String &pathAndQuery, JsonDocument &doc, const JsonDocument *filter) {
+    openf1Throttle();
+    int code = httpGetJson(String(OPENF1) + pathAndQuery, doc, filter, openf1Token());
+    if (code == 404) {   // OpenF1 answers 404 when nothing matches (e.g. no position changes yet)
+        doc.clear();
+        doc.to<JsonArray>();
+        code = 200;
+    }
+    return code;
+}
+
+struct SessionInfo {
+    int key = 0;
+    time_t start = 0, end = 0;
+    char name[48] = "";
+};
+
+static SessionInfo g_session;      // session being shown on the live screen
+static bool g_liveActive = false;
+static bool g_replay = false;
+static uint32_t g_replayStartedMs = 0;
+static time_t g_replayFrom = 0;
+static time_t g_replayEnd = 0;     // chequered flag + 90 s; the replay loops back after this
+static int g_myNumber = 0;          // our driver's car number in this session
+static int g_positions[100];
+static time_t g_positionsUpTo = 0;
+static int g_lap = 0, g_stops = 0;
+static char g_compound[12] = "";
+static char g_teamColour[100][7];
+static char g_acronym[100][4];
+static uint32_t g_nextSessionCheck = 0, g_nextTick = 0;
+static int g_rotate = 0;
+
+static void sessionFromJson(JsonObject s, SessionInfo &out) {
+    out.key = s["session_key"] | 0;
+    out.start = parseIsoUtc(s["date_start"]);
+    out.end = parseIsoUtc(s["date_end"]);
+    snprintf(out.name, sizeof(out.name), "%s · %s", (const char *)(s["country_name"] | ""), (const char *)(s["session_name"] | ""));
+}
+
+static bool loadSessionDrivers() {
+    JsonDocument filter;
+    filter[0]["driver_number"] = true; filter[0]["name_acronym"] = true; filter[0]["team_colour"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    if (openf1Get("/drivers?session_key=" + String(g_session.key), doc, &filter) != 200) return false;
+    char myCode[4] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) copyStr(myCode, sizeof(myCode), d->code);
+    }
+    g_myNumber = settings.driverNumber;
+    memset(g_acronym, 0, sizeof(g_acronym));
+    memset(g_teamColour, 0, sizeof(g_teamColour));
+    for (JsonObject d : doc.as<JsonArray>()) {
+        int n = d["driver_number"] | 0;
+        if (n <= 0 || n >= 100) continue;
+        copyStr(g_acronym[n], 4, d["name_acronym"]);
+        copyStr(g_teamColour[n], 7, d["team_colour"]);
+        if (myCode[0] && strcmp(g_acronym[n], myCode) == 0) g_myNumber = n;
+    }
+    return true;
+}
+
+static void resetLive() {
+    g_liveActive = false;
+    g_session = SessionInfo();
+    memset(g_positions, 0, sizeof(g_positions));
+    g_positionsUpTo = 0;
+    g_lap = 0; g_stops = 0; g_compound[0] = 0;
+    Lock l;
+    app.live = LiveData();
+    app.liveVersion++;
+}
+
+// Decide whether there's a race to show: a real one happening now, or (test mode) the last race.
+static void checkSession() {
+    JsonDocument filter;
+    filter[0]["session_key"] = true; filter[0]["session_name"] = true; filter[0]["session_type"] = true;
+    filter[0]["date_start"] = true; filter[0]["date_end"] = true; filter[0]["country_name"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    time_t now = time(nullptr);
+
+    if (settings.replayMode) {
+        if (g_replay && g_session.key) return;   // already replaying
+        int year = currentYear();
+        SessionInfo best;
+        for (int y = year; y >= year - 1 && !best.key; y--) {
+            doc.clear();
+            if (openf1Get("/sessions?session_name=Race&year=" + String(y), doc, &filter) != 200) continue;
+            for (JsonObject s : doc.as<JsonArray>()) {
+                SessionInfo si;
+                sessionFromJson(s, si);
+                if (si.end && si.end < now && si.end > best.end) best = si;
+            }
+        }
+        if (!best.key) return;
+        // The schedule's end time runs long; replay around the real chequered flag instead.
+        JsonDocument ff;
+        ff[0]["date"] = true;
+        doc.clear();
+        time_t flag = 0;
+        if (openf1Get("/race_control?session_key=" + String(best.key) + "&flag=CHEQUERED", doc, &ff) == 200 && doc.size())
+            flag = parseIsoUtc(doc[0]["date"]);
+        if (!flag) flag = best.end - 30 * 60;
+        resetLive();
+        g_session = best;
+        g_replay = true;
+        g_liveActive = true;
+        g_replayFrom = flag - 15 * 60;   // the last 15 minutes: the exciting bit
+        g_replayEnd = flag + 90;
+        g_replayStartedMs = millis();
+        loadSessionDrivers();
+        return;
+    }
+
+    g_replay = false;
+    if (openf1Get("/sessions?session_key=latest", doc, &filter) != 200) {
+        if (g_liveActive) resetLive();
+        return;
+    }
+    JsonObject s = doc[0];
+    String type = s["session_type"] | "";
+    SessionInfo si;
+    sessionFromJson(s, si);
+    bool isRace = type == "Race";   // races and sprints
+    bool inWindow = si.start && now >= si.start - 5 * 60 && now <= si.end + 15 * 60;
+    if (isRace && inWindow && openf1Token()) {
+        if (si.key != g_session.key) {
+            resetLive();
+            g_session = si;
+            loadSessionDrivers();
+        }
+        g_liveActive = true;
+    } else if (g_liveActive) {
+        resetLive();
+    }
+}
+
+static const char *fmtGap(JsonVariant v, char *buf, size_t n, const char *leaderText) {
+    if (v.isNull()) copyStr(buf, n, leaderText);
+    else if (v.is<float>() || v.is<int>()) snprintf(buf, n, "+%.3f", v.as<float>());
+    else copyStr(buf, n, v.as<const char *>());
+    return buf;
+}
+
+static void liveTick() {
+    time_t now = time(nullptr);
+    time_t T = g_replay ? g_replayFrom + (millis() - g_replayStartedMs) / 1000 : now - 3;
+    if (g_replay && T > g_replayEnd) {   // loop the replay
+        g_replayStartedMs = millis();
+        T = g_replayFrom;
+        memset(g_positions, 0, sizeof(g_positions));
+        g_positionsUpTo = 0;
+        g_lap = 0;
+    }
+    String sk = "?session_key=" + String(g_session.key);
+    String Tiso = isoUtc(T);
+    JsonDocument doc(PsramAllocator::instance());
+
+    // 1) positions: full history the first time, then just what changed
+    {
+        JsonDocument f;
+        f[0]["driver_number"] = true; f[0]["position"] = true;
+        String q = "/position" + sk + "&date%3C=" + Tiso;
+        if (g_positionsUpTo) q += "&date%3E" + isoUtc(g_positionsUpTo);
+        if (openf1Get(q, doc, &f) == 200) {
+            for (JsonObject p : doc.as<JsonArray>()) {
+                int n = p["driver_number"] | 0;
+                if (n > 0 && n < 100) g_positions[n] = p["position"] | 0;
+            }
+            g_positionsUpTo = T;
+        }
+    }
+
+    // 2) gaps for everyone over the last few seconds
+    char myGap[16] = "", myInt[16] = "";
+    char gaps[100][16];
+    memset(gaps, 0, sizeof(gaps));
+    {
+        JsonDocument f;
+        f[0]["driver_number"] = true; f[0]["gap_to_leader"] = true; f[0]["interval"] = true;
+        doc.clear();
+        if (openf1Get("/intervals" + sk + "&date%3E" + isoUtc(T - 20) + "&date%3C=" + Tiso, doc, &f) == 200) {
+            for (JsonObject iv : doc.as<JsonArray>()) {
+                int n = iv["driver_number"] | 0;
+                if (n <= 0 || n >= 100) continue;
+                fmtGap(iv["gap_to_leader"], gaps[n], 16, "Leader");
+                if (n == g_myNumber) {
+                    copyStr(myGap, sizeof(myGap), gaps[n]);
+                    fmtGap(iv["interval"], myInt, sizeof(myInt), "—");
+                }
+            }
+        }
+    }
+
+    // 3) car telemetry for our driver
+    int speed = -1, gear = 0, throttle = 0;
+    bool brake = false;
+    {
+        JsonDocument f;
+        f[0]["speed"] = true; f[0]["n_gear"] = true; f[0]["throttle"] = true; f[0]["brake"] = true;
+        doc.clear();
+        if (openf1Get("/car_data" + sk + "&driver_number=" + g_myNumber + "&date%3E" + isoUtc(T - 3) + "&date%3C=" + Tiso, doc, &f) == 200) {
+            JsonArray a = doc.as<JsonArray>();
+            if (a.size()) {
+                JsonObject last = a[a.size() - 1];
+                speed = last["speed"] | 0;
+                gear = last["n_gear"] | 0;
+                throttle = last["throttle"] | 0;
+                brake = (last["brake"] | 0) > 0;
+            }
+        }
+    }
+
+    // 4) one slower-changing thing per tick: lap, tyres, race control
+    char rc[160] = "";
+    bool haveRc = false;
+    switch (g_rotate++ % 3) {
+    case 0: {
+        JsonDocument f;
+        f[0]["lap_number"] = true;
+        doc.clear();
+        if (openf1Get("/laps" + sk + "&driver_number=" + g_myNumber + "&date_start%3C=" + Tiso, doc, &f) == 200)
+            for (JsonObject l : doc.as<JsonArray>()) g_lap = max(g_lap, (int)(l["lap_number"] | 0));
+        break;
+    }
+    case 1: {
+        JsonDocument f;
+        f[0]["compound"] = true; f[0]["lap_start"] = true;
+        doc.clear();
+        if (openf1Get("/stints" + sk + "&driver_number=" + g_myNumber, doc, &f) == 200) {
+            int count = 0;
+            for (JsonObject s : doc.as<JsonArray>()) {
+                if ((s["lap_start"] | 0) <= max(g_lap, 1)) {
+                    count++;
+                    copyStr(g_compound, sizeof(g_compound), s["compound"]);
+                }
+            }
+            g_stops = max(0, count - 1);
+        }
+        break;
+    }
+    case 2: {
+        JsonDocument f;
+        f[0]["message"] = true;
+        doc.clear();
+        if (openf1Get("/race_control" + sk + "&date%3E" + isoUtc(T - 15 * 60) + "&date%3C=" + Tiso, doc, &f) == 200) {
+            JsonArray a = doc.as<JsonArray>();
+            if (a.size()) {
+                copyStr(rc, sizeof(rc), a[a.size() - 1]["message"]);
+                haveRc = true;
+            }
+        }
+        break;
+    }
+    }
+
+    // Publish
+    Lock l;
+    LiveData &L = app.live;
+    L.active = true;
+    L.replay = g_replay;
+    copyStr(L.sessionName, sizeof(L.sessionName), g_session.name);
+    L.lap = g_lap;
+    L.position = g_positions[g_myNumber];
+    if (myGap[0]) copyStr(L.gapToLeader, sizeof(L.gapToLeader), myGap);
+    if (myInt[0]) copyStr(L.interval, sizeof(L.interval), myInt);
+    copyStr(L.compound, sizeof(L.compound), g_compound);
+    L.stops = g_stops;
+    if (speed >= 0) { L.speedKmh = speed; L.gear = gear; L.throttle = throttle; L.braking = brake; }
+    if (haveRc) copyStr(L.raceControl, sizeof(L.raceControl), rc);
+
+    // Timing rows: P1, P2 and our driver (or P3 if we're in the top three)
+    int byPos[30] = {0};
+    for (int n = 1; n < 100; n++)
+        if (g_positions[n] > 0 && g_positions[n] < 30) byPos[g_positions[n]] = n;
+    int rows[3] = {byPos[1], byPos[2], byPos[3]};
+    int myPos = g_positions[g_myNumber];
+    if (myPos > 3) rows[2] = g_myNumber;
+    L.topCount = 0;
+    for (int i = 0; i < 3; i++) {
+        int n = rows[i];
+        if (!n) continue;
+        TimingRow &r = L.top[L.topCount++];
+        r.number = n;
+        r.pos = g_positions[n];
+        copyStr(r.gap, sizeof(r.gap), r.pos == 1 ? "Leader" : gaps[n][0] ? gaps[n] : "");
+    }
+    app.liveVersion++;
+}
+
+// Acronym / team colour lookups for the UI's timing rows.
+const char *liveAcronym(int n) { return (n > 0 && n < 100) ? g_acronym[n] : ""; }
+const char *liveTeamColour(int n) { return (n > 0 && n < 100) ? g_teamColour[n] : ""; }
+
+// ---------------------------------------------------------------- task
+
+static void netTask(void *) {
+    uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0;
+    bool lastReplaySetting = settings.replayMode;
+    int lastDriver = settings.driverNumber;
+
+    for (;;) {
+        if (WiFi.status() != WL_CONNECTED || !timeIsValid()) { delay(500); continue; }
+        uint32_t ms = millis();
+
+        if (app.refreshRequested || settings.driverNumber != lastDriver || settings.replayMode != lastReplaySetting) {
+            app.refreshRequested = false;
+            lastDriver = settings.driverNumber;
+            lastReplaySetting = settings.replayMode;
+            nextDrivers = nextResult = nextSchedule = nextNews = 0;
+            g_replay = false;
+            resetLive();
+            g_nextSessionCheck = 0;
+        }
+
+        if ((int32_t)(ms - nextDrivers) >= 0) nextDrivers = ms + (fetchDrivers() ? 10 : 1) * 60000UL;
+        if ((int32_t)(ms - nextResult) >= 0) nextResult = ms + (fetchLastRace() ? 10 : 1) * 60000UL;
+        if ((int32_t)(ms - nextSchedule) >= 0) nextSchedule = ms + (fetchSchedule() ? 60 : 2) * 60000UL;
+        if ((int32_t)(ms - nextNews) >= 0) nextNews = ms + (fetchNews() ? 15 : 2) * 60000UL;
+
+        if ((int32_t)(millis() - g_nextSessionCheck) >= 0) {
+            checkSession();
+            g_nextSessionCheck = millis() + (g_liveActive ? 120 : 60) * 1000UL;
+        }
+        if (g_liveActive && g_session.key && (int32_t)(millis() - g_nextTick) >= 0) {
+            g_nextTick = millis() + 10000;
+            liveTick();
+        }
+
+        otaTick();
+        delay(250);
+    }
+}
+
+void netTaskStart() {
+    xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
+}

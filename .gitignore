@@ -1,0 +1,4 @@
+.pio/
+.vscode/
+*.pyc
+include/test_config.h

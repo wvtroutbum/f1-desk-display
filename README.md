@@ -1,0 +1,90 @@
+# F1 Desk Display
+
+A 7" touchscreen desk display that follows one Formula 1 driver: championship position, last
+result, headlines and the next race between races, and live timing during races. Colours follow
+the driver's team. Built for the **Elecrow CrowPanel 7.0" ESP32-S3 HMI** (800×480, capacitive
+touch, V3.0 board).
+
+## What's on the screen
+
+| Screen | Shows | How to get there |
+| --- | --- | --- |
+| Status | Car number, name, team; last race result; championship position and points; 3 headlines (driver stories first); next race | Default |
+| Live | Position, gap, tyre and stops, speed and gear, throttle/brake, top-3 timing, race-control messages | Opens on its own when a race starts; tap the status screen while one is running |
+| Settings | Driver, name on screen, time zone, mph/km/h, brightness, Wi-Fi, test mode, live-timing account, updates | Hold the screen about half a second |
+| Wi-Fi setup | Nearby 2.4 GHz networks + on-screen keyboard | First boot, lost network, or Settings → Wi-Fi |
+
+## Data sources
+
+- **Jolpica** (`api.jolpi.ca`) — standings, results, calendar. Free, no key.
+- **OpenF1** (`api.openf1.org`) — live timing. Past sessions are free; real-time data during a
+  session needs OpenF1's paid plan. Enter that account under Settings → Live timing account.
+- **RSS** — formula1.com and Autosport headlines; betting and odds stories are skipped.
+
+**Test mode** (Settings) replays the last 15 minutes of the most recent race through the live
+screen as if it were happening now — free, and the easiest way to check everything works.
+
+## First-time flashing (USB)
+
+1. Install [PlatformIO](https://platformio.org/install/cli) (or the VS Code extension).
+2. Plug the board in with USB-C.
+3. `pio run -e crowpanel7 -t upload`
+
+Or flash a release's `firmware-full-usb.bin` at address `0x0` with any ESP32 flasher
+(e.g. `esptool.py write_flash 0x0 firmware-full-usb.bin`).
+
+After that, updates arrive over Wi-Fi.
+
+## Updates over Wi-Fi
+
+The boards check `https://github.com/<repo>/releases/latest/download/manifest.json`.
+They install new versions automatically between 2 and 5 am local time (if "Install updates
+automatically" is on), or right away from Settings → Software update → Check now.
+
+To ship an update:
+
+```sh
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+GitHub Actions (`.github/workflows/release.yml`) builds the firmware and publishes a release
+with firmware and a manifest for each board type (`manifest.json` for the CrowPanel,
+`manifest-tdisplay.json` for the test board), so a board only ever installs firmware built for it. The repo must be **public**
+so the boards can download releases without a password. The repo name is baked into each build
+automatically by CI; for local builds set `custom_github_repo` in `platformio.ini`.
+
+## Test board: LilyGO T-Display-S3
+
+Runs the same data, replay and update code with a small 320×170 readout and a detailed log over
+USB — handy before the CrowPanels arrive (the T-Display-S3 from HackerBox 0085 works).
+
+1. Copy `include/test_config.example.h` to `include/test_config.h` and fill in your 2.4 GHz
+   Wi-Fi, driver number and time zone. (That file is git-ignored.)
+2. Plug in the board, then `pio run -e tdisplay-test -t upload`
+3. Watch the log: `pio device monitor -e tdisplay-test`
+
+Buttons: left (BOOT) switches Status / Live view; right toggles test mode (replay the last race);
+hold right for 2 s to check for updates now. The board saves its Wi-Fi the first time, so later
+over-the-air updates keep working.
+
+## Project layout
+
+| Path | What |
+| --- | --- |
+| `src/crowpanel/` | CrowPanel entry point and all screens (LVGL 9) |
+| `src/tdisplay/` | T-Display-S3 test board entry point |
+| `src/f1data.cpp` | Network task: Jolpica, RSS, OpenF1 live + replay |
+| `src/ota.cpp` | GitHub-release updates |
+| `src/settings.cpp` | Saved settings (NVS) and time zones |
+| `src/teams.h` | Team colour themes — edit freely |
+| `src/crowpanel/fonts/` | Titillium Web, converted with `lv_font_conv` (SIL Open Font License) |
+| `include/board.h`, `include/touch.h`, `patches/`, `scripts/patch_lovyangfx.py` | Display/touch setup from Elecrow's V3.0 PlatformIO example |
+| `partitions_ota.csv` | Two 1.9 MB app slots so updates can be installed safely |
+
+## Notes
+
+- Wi-Fi is 2.4 GHz only (ESP32-S3).
+- Touch setup is for V3.0 boards (GT911 reset through the PCA9557 expander). Older V1/V2 boards
+  need Elecrow's V1/V2 touch code instead.
+- The screen may flicker while an update is being written; it restarts by itself when done.
