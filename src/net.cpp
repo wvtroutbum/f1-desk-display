@@ -18,8 +18,8 @@ PsramAllocator *PsramAllocator::instance() {
     return &a;
 }
 
-void netAttachCertBundle(NetworkClientSecure &client) {
-    client.setCACertBundle(crt_bundle_start, crt_bundle_end - crt_bundle_start);
+void SecureClient::attachBundle() {
+    setCACertBundle(crt_bundle_start, crt_bundle_end - crt_bundle_start);
 }
 
 static const size_t MAX_JSON_BODY = 512 * 1024;   // OpenF1 position data grows through a race
@@ -27,8 +27,7 @@ static const size_t MAX_JSON_BODY = 512 * 1024;   // OpenF1 position data grows 
 static const char *USER_AGENT = "F1DeskDisplay/" FW_VERSION " (ESP32-S3)";
 
 int httpGetJson(const String &url, JsonDocument &doc, const JsonDocument *filter, const char *bearerToken) {
-    NetworkClientSecure client;
-    netAttachCertBundle(client);
+    SecureClient client;
     client.setTimeout(15);
     HTTPClient http;
     http.useHTTP10(true);  // no chunked encoding, so the body can be parsed straight off the stream
@@ -89,8 +88,7 @@ int httpGetJson(const String &url, JsonDocument &doc, const JsonDocument *filter
 }
 
 int httpGetStream(const String &url, const std::function<bool(const char *, size_t)> &onChunk) {
-    NetworkClientSecure client;
-    netAttachCertBundle(client);
+    SecureClient client;
     client.setTimeout(15);
     HTTPClient http;
     http.useHTTP10(true);
@@ -120,8 +118,7 @@ int httpGetStream(const String &url, const std::function<bool(const char *, size
 }
 
 int httpPostFormJson(const String &url, const String &body, JsonDocument &doc) {
-    NetworkClientSecure client;
-    netAttachCertBundle(client);
+    SecureClient client;
     HTTPClient http;
     http.useHTTP10(true);
     http.setTimeout(15000);

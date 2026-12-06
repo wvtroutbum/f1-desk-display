@@ -16,7 +16,26 @@ struct PsramAllocator : ArduinoJson::Allocator {
     static PsramAllocator *instance();
 };
 
-void netAttachCertBundle(NetworkClientSecure &client);
+// HTTPS client that checks servers against the built-in root-certificate bundle on every
+// connection. arduino-esp32 3.3's stop() wipes the bundle hook but keeps the "use bundle" flag,
+// so a plain NetworkClientSecure fails its second connection ("No CA Chain is set") — which is
+// exactly what following a redirect does, e.g. GitHub release downloads.
+class SecureClient : public NetworkClientSecure {
+public:
+    SecureClient() { attachBundle(); }
+    using NetworkClientSecure::connect;
+    int connect(const char *host, uint16_t port, int32_t timeout) override {
+        attachBundle();
+        return NetworkClientSecure::connect(host, port, timeout);
+    }
+    int connect(IPAddress ip, uint16_t port, int32_t timeout) override {
+        attachBundle();
+        return NetworkClientSecure::connect(ip, port, timeout);
+    }
+
+private:
+    void attachBundle();
+};
 
 // GET a JSON document. `filter` keeps only the fields we need so big responses stay small.
 // Returns the HTTP status (200 on success), or a negative number on connection errors.

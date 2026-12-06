@@ -69,8 +69,7 @@ static bool checkAndMaybeInstall(bool install) {
     app.otaPercent = 0;
     delay(500);   // let the UI show the update screen
 
-    NetworkClientSecure client;
-    netAttachCertBundle(client);
+    SecureClient client;
     client.setTimeout(30);
     httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
     httpUpdate.rebootOnUpdate(true);
