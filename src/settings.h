@@ -25,3 +25,4 @@ extern Settings settings;
 void settingsLoad();
 void settingsSave();
 void applyTimeZone();
+void startTimeSync();   // start NTP for the saved time zone (call once, from setup)

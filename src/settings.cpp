@@ -54,3 +54,14 @@ void applyTimeZone() {
     setenv("TZ", TIMEZONES[settings.tzIndex].posix, 1);
     tzset();
 }
+
+void startTimeSync() {
+    // NTP servers are given as addresses (Google's time.google.com anycast IPs, which Google
+    // documents as stable), not hostnames. With hostnames, SNTP keeps a DNS lookup pending, and
+    // arduino-esp32 3.3's first hostByName() after getting an IP clears the DNS cache, which runs
+    // SNTP's callback from our network task without the lwIP lock: "assert failed:
+    // udp_new_ip_type ... Required to lock TCPIP core functionality!". That race hits after a
+    // software restart (e.g. installing an update), when the clock is already set so the first
+    // HTTPS request goes out at once, and each crash restarts into the same race.
+    configTzTime(TIMEZONES[settings.tzIndex].posix, "216.239.35.0", "216.239.35.4", "216.239.35.8");
+}

@@ -363,7 +363,7 @@ void setup() {
     } else {
         WiFi.begin();
     }
-    configTzTime(TIMEZONES[settings.tzIndex].posix, "pool.ntp.org", "time.google.com");
+    startTimeSync();
     netTaskStart();
 }
 

@@ -77,7 +77,7 @@ void setup() {
     if (haveSavedWifi()) WiFi.begin();
     else uiShowWifiSetup("Welcome! Pick your home Wi-Fi to get started.");
 
-    configTzTime(TIMEZONES[settings.tzIndex].posix, "pool.ntp.org", "time.google.com");
+    startTimeSync();
     netTaskStart();
 }
 
