@@ -99,7 +99,10 @@ void otaTick() {
     struct tm lt;
     localtime_r(&now, &lt);
     bool overnight = lt.tm_hour >= 2 && lt.tm_hour < 5;
-    if (settings.autoUpdate && overnight) checkAndMaybeInstall(true);
+    // A test build (flashed over USB, version 0.0.0-dev) never replaces itself with a release on its own;
+    // "Check for updates" in Settings still installs one when asked.
+    bool devBuild = strstr(FW_VERSION, "-dev") != nullptr;
+    if (settings.autoUpdate && overnight && !devBuild) checkAndMaybeInstall(true);
     else {
         static bool first = true;
         if (first || lt.tm_hour % 6 == 0) checkAndMaybeInstall(false);   // just report "available"

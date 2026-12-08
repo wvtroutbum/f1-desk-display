@@ -48,3 +48,27 @@ inline uint32_t teamStripe(const char *teamId) {
     const TeamTheme &t = themeFor(teamId);
     return t.solidPanel ? t.panel : t.accent;
 }
+
+// How headlines usually name each team (Jolpica's full names like "Haas F1 Team" or
+// "RB F1 Team" rarely appear in titles). First entry is used in the news search.
+struct TeamNewsNames { const char *id; const char *names[3]; };
+static const TeamNewsNames TEAM_NEWS_NAMES[] = {
+    {"mclaren", {"McLaren"}},
+    {"red_bull", {"Red Bull"}},
+    {"ferrari", {"Ferrari"}},
+    {"mercedes", {"Mercedes"}},
+    {"aston_martin", {"Aston Martin"}},
+    {"alpine", {"Alpine"}},
+    {"williams", {"Williams"}},
+    {"rb", {"Racing Bulls", "VCARB", "RB F1"}},
+    {"audi", {"Audi"}},
+    {"sauber", {"Sauber", "Kick Sauber"}},
+    {"haas", {"Haas"}},
+    {"cadillac", {"Cadillac"}},
+};
+
+inline const TeamNewsNames *teamNewsNames(const char *teamId) {
+    for (const auto &t : TEAM_NEWS_NAMES)
+        if (teamId && strcmp(t.id, teamId) == 0) return &t;
+    return nullptr;
+}

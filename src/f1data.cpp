@@ -4,7 +4,10 @@
 #include "net.h"
 #include "ota.h"
 #include "timeutil.h"
+#include "teams.h"
+#include "circuits.h"
 #include <WiFi.h>
+#include <algorithm>
 
 static const char *JOLPICA = "https://api.jolpi.ca/ergast/f1";
 static const char *OPENF1 = "https://api.openf1.org/v1";
@@ -159,22 +162,116 @@ static bool fetchLastRace() {
 
 // ---------------------------------------------------------------- Jolpica: next race
 
-static bool findNextRace(int season, char *name, size_t n, time_t &when) {
+static void fillRace(JsonObject r, RaceInfo &ri, bool past) {
+    memset(&ri, 0, sizeof(ri));
+    ri.valid = true;
+    ri.past = past;
+    ri.season = atoi(r["season"] | "0");
+    ri.round = atoi(r["round"] | "0");
+    copyStr(ri.name, sizeof(ri.name), r["raceName"]);
+    JsonObject c = r["Circuit"];
+    copyStr(ri.circuitId, sizeof(ri.circuitId), c["circuitId"]);
+    copyStr(ri.circuitName, sizeof(ri.circuitName), c["circuitName"]);
+    copyStr(ri.locality, sizeof(ri.locality), c["Location"]["locality"]);
+    copyStr(ri.country, sizeof(ri.country), c["Location"]["country"]);
+    static const struct { const char *key, *name; } SESS[] = {
+        {"FirstPractice", "Practice 1"}, {"SecondPractice", "Practice 2"}, {"ThirdPractice", "Practice 3"},
+        {"SprintQualifying", "Sprint Quali"}, {"SprintShootout", "Sprint Quali"}, {"Sprint", "Sprint"},
+        {"Qualifying", "Qualifying"},
+    };
+    auto add = [&](const char *name, JsonObject o) {
+        if (o.isNull() || ri.sessionCount >= MAX_SESSIONS) return;
+        RaceSession &rs = ri.sessions[ri.sessionCount++];
+        copyStr(rs.name, sizeof(rs.name), name);
+        rs.when = parseIsoUtc(o["date"], o["time"] | "12:00:00Z");
+    };
+    for (auto &x : SESS) add(x.name, r[x.key]);
+    add("Race", r);
+    // Sessions in time order (sprint weekends run sprint quali/sprint before qualifying).
+    std::sort(ri.sessions, ri.sessions + ri.sessionCount,
+              [](const RaceSession &a, const RaceSession &b) { return a.when < b.when; });
+}
+
+// Finds the next race of `season`. If there is none (season over) and lastIfNone is set,
+// fills `out` with the season's final race instead and returns false.
+static bool findNextRace(int season, char *name, size_t n, time_t &when, RaceInfo &out, bool lastIfNone) {
     JsonDocument filter;
     auto race = filter["MRData"]["RaceTable"]["Races"][0];
+    race["season"] = true; race["round"] = true;
     race["raceName"] = true; race["date"] = true; race["time"] = true;
+    auto c = race["Circuit"];
+    c["circuitId"] = true; c["circuitName"] = true;
+    c["Location"]["locality"] = true; c["Location"]["country"] = true;
+    for (const char *k : {"FirstPractice", "SecondPractice", "ThirdPractice", "SprintQualifying", "SprintShootout", "Sprint", "Qualifying"}) {
+        race[k]["date"] = true; race[k]["time"] = true;
+    }
     JsonDocument doc(PsramAllocator::instance());
     if (httpGetJson(String(JOLPICA) + "/" + season + ".json?limit=40", doc, &filter) != 200) return false;
     time_t now = time(nullptr);
-    for (JsonObject r : doc["MRData"]["RaceTable"]["Races"].as<JsonArray>()) {
+    JsonArray races = doc["MRData"]["RaceTable"]["Races"];
+    for (JsonObject r : races) {
         time_t t = parseIsoUtc(r["date"], r["time"] | "14:00:00Z");
         if (t > now - 3 * 3600) {   // still "next" until about 3 h after the start
             shortRaceName(name, n, r["raceName"]);
             when = t;
+            fillRace(r, out, false);
             return true;
         }
     }
+    if (lastIfNone && races.size()) fillRace(races[races.size() - 1], out, true);
     return false;
+}
+
+// The chosen driver's results at one circuit, all years.
+static bool fetchHistory(RaceInfo &ri) {
+    char driverId[32] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) copyStr(driverId, sizeof(driverId), d->id);
+    }
+    if (!driverId[0] || !ri.circuitId[0]) return false;
+    JsonDocument filter;
+    auto race = filter["MRData"]["RaceTable"]["Races"][0];
+    race["season"] = true;
+    auto res = race["Results"][0];
+    res["grid"] = true; res["position"] = true; res["positionText"] = true;
+    res["Constructor"]["name"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    String url = String(JOLPICA) + "/drivers/" + driverId + "/circuits/" + ri.circuitId + "/results.json?limit=100";
+    if (httpGetJson(url, doc, &filter) != 200) return false;
+
+    ri.starts = ri.wins = ri.podiums = ri.bestFinish = ri.rowCount = 0;
+    JsonArray races = doc["MRData"]["RaceTable"]["Races"];
+    for (JsonObject r : races) {
+        JsonObject x = r["Results"][0];
+        if (x.isNull()) continue;
+        ri.starts++;
+        const char *pt = x["positionText"] | "";
+        int pos = atoi(x["position"] | "0");
+        bool classified = isdigit((unsigned char)pt[0]);
+        if (classified) {
+            if (pos == 1) ri.wins++;
+            if (pos <= 3) ri.podiums++;
+            if (!ri.bestFinish || pos < ri.bestFinish) ri.bestFinish = pos;
+        }
+    }
+    // Newest first, up to MAX_HISTORY rows.
+    for (int i = (int)races.size() - 1; i >= 0 && ri.rowCount < MAX_HISTORY; i--) {
+        JsonObject r = races[i];
+        JsonObject x = r["Results"][0];
+        if (x.isNull()) continue;
+        HistoryRow &h = ri.rows[ri.rowCount++];
+        h.season = atoi(r["season"] | "0");
+        h.grid = atoi(x["grid"] | "0");
+        const char *pt = x["positionText"] | "";
+        if (isdigit((unsigned char)pt[0])) snprintf(h.result, sizeof(h.result), "P%d", atoi(x["position"] | "0"));
+        else copyStr(h.result, sizeof(h.result), pt[0] == 'D' ? "DSQ" : pt[0] == 'W' ? "DNS" : "DNF");
+        copyStr(h.team, sizeof(h.team), x["Constructor"]["name"]);
+    }
+    snprintf(ri.historyKey, sizeof(ri.historyKey), "%s/%s", driverId, ri.circuitId);
+    ri.historyValid = true;
+    return true;
 }
 
 static bool fetchSchedule() {
@@ -182,24 +279,69 @@ static bool fetchSchedule() {
     char name[48] = "";
     time_t when = 0;
     bool finished = false;
-    if (!findNextRace(g_season, name, sizeof(name), when)) {
+    // ~1 KB scratch copies, kept in PSRAM (internal RAM is needed for TLS).
+    static RaceInfo *riBuf = (RaceInfo *)heap_caps_calloc(2, sizeof(RaceInfo), MALLOC_CAP_SPIRAM);
+    if (!riBuf) return false;
+    RaceInfo &ri = riBuf[0];
+    memset(&ri, 0, sizeof(ri));
+    if (!findNextRace(g_season, name, sizeof(name), when, ri, true)) {
         finished = true;
-        if (!findNextRace(g_season + 1, name, sizeof(name), when)) {
+        RaceInfo &next = riBuf[1];
+        memset(&next, 0, sizeof(next));
+        if (findNextRace(g_season + 1, name, sizeof(name), when, next, false)) ri = next;
+        else {
             snprintf(name, sizeof(name), "%d season opener", g_season + 1);
-            when = 0;
+            when = 0;   // ri keeps the season's final race (past = true)
         }
     }
+    // Driver history: reuse what we have unless the driver or circuit changed.
+    {
+        char driverId[32] = "";
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) copyStr(driverId, sizeof(driverId), d->id);
+        char key[64];
+        snprintf(key, sizeof(key), "%s/%s", driverId, ri.circuitId);
+        if (app.race.historyValid && strcmp(app.race.historyKey, key) == 0) {
+            ri.historyValid = true;
+            copyStr(ri.historyKey, sizeof(ri.historyKey), key);
+            ri.starts = app.race.starts; ri.wins = app.race.wins;
+            ri.podiums = app.race.podiums; ri.bestFinish = app.race.bestFinish;
+            memcpy(ri.rows, app.race.rows, sizeof(ri.rows));
+            ri.rowCount = app.race.rowCount;
+        }
+    }
+    bool historyMissing = ri.valid && !ri.historyValid && settings.driverNumber && !fetchHistory(ri);
+    if (ri.valid)
+        Serial.printf("[race] %s %d round %d at %s (%s), %d sessions; driver history %s: %d starts, %d rows\n",
+                      ri.past ? "last race" : "next race", ri.season, ri.round, ri.circuitId,
+                      circuitFacts(ri.circuitId) ? "facts ok" : "no facts", ri.sessionCount,
+                      ri.historyValid ? "ok" : "missing", ri.starts, ri.rowCount);
+
     Lock l;
     copyStr(app.status.nextRaceName, sizeof(app.status.nextRaceName), name);
     app.status.nextRaceTime = when;
     app.status.seasonFinished = finished;
     app.statusVersion++;
-    return true;
+    if (ri.valid) {
+        app.race = ri;
+        app.raceVersion++;
+    }
+    return !historyMissing;   // retry in a couple of minutes if the history didn't load
 }
 
 // ---------------------------------------------------------------- RSS headlines
 
-struct RssItem { String title; time_t published; int feed; };
+// Fixed-size so a vector of them is one PSRAM block rather than hundreds of small
+// internal-RAM strings (internal RAM is needed for TLS).
+struct RssItem {
+    char title[160];
+    char source[24];
+    char link[400];
+    char summary[320];
+    time_t published;
+    int feed;
+};
 
 static String decodeEntities(const String &in) {
     String out;
@@ -229,12 +371,40 @@ static String decodeEntities(const String &in) {
     return out;
 }
 
-// Tiny streaming RSS reader: pulls <title> and <pubDate> out of each <item>.
+// Strip HTML tags and squeeze whitespace: feed descriptions often carry <p>, <br> and links.
+static String plainText(const String &in) {
+    String out;
+    bool inTag = false, space = false;
+    for (size_t i = 0; i < in.length(); i++) {
+        char c = in[i];
+        if (c == '<') { inTag = true; continue; }
+        if (c == '>' && inTag) { inTag = false; space = true; continue; }
+        if (inTag) continue;
+        if (isspace((unsigned char)c)) { space = true; continue; }
+        if (space && out.length()) out += ' ';
+        space = false;
+        out += c;
+    }
+    return out;
+}
+
+// Copy into a fixed field; if it doesn't fit, cut at a word and end with "…".
+static void copyTrimmed(char *dst, size_t n, const String &s) {
+    if (s.length() < n) { strlcpy(dst, s.c_str(), n); return; }
+    String t = s.substring(0, n - 4);
+    int sp = t.lastIndexOf(' ');
+    if (sp > (int)n / 2) t.remove(sp);
+    t += "\xE2\x80\xA6";
+    strlcpy(dst, t.c_str(), n);
+}
+
+// Tiny streaming RSS reader: pulls title, date, link and description out of each <item>.
 class RssParser {
 public:
     std::vector<RssItem> *items;
     int feed;
     size_t maxItems = 25;
+    bool wantSummary = true;
 
     bool feedChars(const char *p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -246,14 +416,17 @@ public:
 
 private:
     enum Mode { TEXT, TAG, CDATA, COMMENT } mode = TEXT;
-    enum Field { NONE, TITLE, DATE } field = NONE;
+    enum Field { NONE, TITLE, DATE, LINK, DESC } field = NONE;
     bool inItem = false;
-    String tag, text, curTitle;
+    String tag, text, curTitle, curLink, curDesc;
     time_t curDate = 0;
     char tail[3] = {0, 0, 0};
 
     void push(char c) { tail[0] = tail[1]; tail[1] = tail[2]; tail[2] = c; }
-    void addText(char c) { if (field != NONE && text.length() < 400) text += c; }
+    void addText(char c) {
+        if (field == NONE) return;
+        if (text.length() < (field == DESC ? 900u : 420u)) text += c;
+    }
 
     void step(char c) {
         push(c);
@@ -287,31 +460,54 @@ private:
         if (sp >= 0) name = name.substring(0, sp);
         if (name.endsWith("/")) return;
         if (name == "item" || name == "entry") {
-            if (!closing) { inItem = true; curTitle = ""; curDate = 0; }
+            if (!closing) { inItem = true; curTitle = curLink = curDesc = ""; curDate = 0; }
             else if (inItem) {
-                if (curTitle.length()) items->push_back({curTitle, curDate, feed});
+                if (curTitle.length()) {
+                    RssItem it = {};
+                    copyTrimmed(it.title, sizeof(it.title), curTitle);
+                    if (curLink.length() < sizeof(it.link)) strlcpy(it.link, curLink.c_str(), sizeof(it.link));
+                    if (curDesc.length()) copyTrimmed(it.summary, sizeof(it.summary), curDesc);
+                    it.published = curDate;
+                    it.feed = feed;
+                    items->push_back(it);
+                }
                 inItem = false;
             }
             return;
         }
         if (!inItem) return;
-        if (name == "title" || name == "pubDate") {
-            if (!closing) { field = name == "title" ? TITLE : DATE; text = ""; }
-            else {
-                if (field == TITLE) curTitle = decodeEntities(text);
-                else if (field == DATE) curDate = parseRfc822(text.c_str());
-                field = NONE;
-            }
+        Field f = name == "title" ? TITLE : name == "pubDate" ? DATE : name == "link" ? LINK
+                : name == "description" ? DESC : NONE;
+        if (f == NONE) return;
+        if (!closing) { field = f; text = ""; return; }
+        if (field == TITLE) curTitle = decodeEntities(text);
+        else if (field == DATE) curDate = parseRfc822(text.c_str());
+        else if (field == LINK) { curLink = text; curLink.trim(); }
+        else if (field == DESC && wantSummary) {
+            curDesc = plainText(decodeEntities(text));
+            if (curDesc.startsWith(curTitle)) curDesc = "";   // some feeds just repeat the title
         }
+        field = NONE;
     }
 };
 
+// Lower-case and drop accents (UTF-8 Latin-1 letters), so "Hülkenberg" matches "Hulkenberg".
+static String fold(const char *in) {
+    static const char *map = "aaaaaaaceeeeiiiidnooooo/ouuuuyty";   // U+00E0..U+00FF
+    String out;
+    for (const unsigned char *p = (const unsigned char *)in; p && *p; p++) {
+        if (*p == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) {
+            unsigned c = (p[1] | 0x20) - 0xA0;   // fold upper-case Latin-1 into lower
+            out += c < 32 ? map[c] : '?';
+            p++;
+        } else out += (char)tolower(*p);
+    }
+    return out;
+}
+
 static bool containsNoCase(const String &hay, const char *needle) {
     if (!needle || !*needle) return false;
-    String h = hay, n = needle;
-    h.toLowerCase();
-    n.toLowerCase();
-    return h.indexOf(n) >= 0;
+    return fold(hay.c_str()).indexOf(fold(needle)) >= 0;
 }
 
 static bool unwanted(const String &title) {
@@ -321,54 +517,114 @@ static bool unwanted(const String &title) {
     return false;
 }
 
+// Big stories show up once per outlet. Two titles that share most of their longer words are
+// treated as the same story.
+static std::vector<String> keyWords(const String &title) {
+    std::vector<String> w;
+    String t = fold(title.c_str()), cur;
+    for (size_t i = 0; i <= t.length(); i++) {
+        char c = i < t.length() ? t[i] : ' ';
+        if (isalnum((unsigned char)c)) cur += c;
+        else { if (cur.length() >= 4) w.push_back(cur); cur = ""; }
+    }
+    return w;
+}
+
+static bool sameStory(const char *a, const char *b) {
+    auto wa = keyWords(a), wb = keyWords(b);
+    if (wa.empty() || wb.empty()) return strcmp(a, b) == 0;
+    int common = 0;
+    for (auto &x : wa)
+        for (auto &y : wb) if (x == y) { common++; break; }
+    int total = wa.size() + wb.size() - common;
+    return common * 10 >= total * 4;   // 40% or more of the words shared
+}
+
 static bool fetchNews() {
+    char last[32] = "", team[40] = "", teamId[24] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) { copyStr(last, sizeof(last), d->last); copyStr(team, sizeof(team), d->team); copyStr(teamId, sizeof(teamId), d->teamId); }
+    }
+    const TeamNewsNames *tn = teamNewsNames(teamId);
+    const char *teamName = tn ? tn->names[0] : team;
+
+    // 1. Stories about this driver and team from every outlet, via a Google News search feed.
+    //    Titles there end in " - Outlet", which becomes the source.
     std::vector<RssItem> items;
+    items.reserve(110);
+    if (last[0]) {
+        String q = "(\"" + String(last) + "\" OR \"" + String(teamName) + "\") F1 when:7d";
+        String url = "https://news.google.com/rss/search?q=" + urlEncode(q) + "&hl=en-US&gl=US&ceid=US:en";
+        RssParser p;
+        p.items = &items;
+        p.feed = -1;
+        p.maxItems = 60;
+        p.wantSummary = false;   // Google's descriptions are just more links
+        httpGetStream(url, [&](const char *buf, size_t n) { return p.feedChars(buf, n); });
+        for (auto &it : items) {
+            char *dash = strstr(it.title, " - ");
+            for (char *d = dash; d; d = strstr(d + 3, " - ")) dash = d;   // last " - "
+            if (dash) { strlcpy(it.source, dash + 3, sizeof(it.source)); *dash = 0; }
+            else strlcpy(it.source, "News", sizeof(it.source));
+        }
+    }
+    // 2. General F1 news, to fill in when there isn't enough about the driver and team.
     for (int f = 0; f < (int)(sizeof(FEEDS) / sizeof(FEEDS[0])); f++) {
+        size_t before = items.size();
         RssParser p;
         p.items = &items;
         p.feed = f;
         p.maxItems = items.size() + 25;
         httpGetStream(FEEDS[f].url, [&](const char *buf, size_t n) { return p.feedChars(buf, n); });
+        for (size_t i = before; i < items.size(); i++) strlcpy(items[i].source, FEEDS[f].name, sizeof(items[i].source));
     }
     if (items.empty()) return false;
 
-    char last[32] = "", team[40] = "";
-    {
-        Lock l;
-        const DriverEntry *d = findDriver(settings.driverNumber);
-        if (d) { copyStr(last, sizeof(last), d->last); copyStr(team, sizeof(team), d->team); }
-    }
-
-    // Driver stories first, then team stories, then everything else; newest first within each group.
-    std::vector<const RssItem *> pick;
-    auto addGroup = [&](int group) {
-        std::vector<const RssItem *> g;
-        for (auto &it : items) {
-            if (unwanted(it.title)) continue;
-            bool isDriver = containsNoCase(it.title, last);
-            bool isTeam = !isDriver && containsNoCase(it.title, team);
-            int itemGroup = isDriver ? 0 : isTeam ? 1 : 2;
-            if (itemGroup == group) g.push_back(&it);
-        }
-        std::stable_sort(g.begin(), g.end(), [](const RssItem *a, const RssItem *b) { return a->published > b->published; });
-        for (auto *it : g) {
-            if (pick.size() >= MAX_HEADLINES) return;
-            bool dup = false;
-            for (auto *q : pick) if (q->title == it->title) dup = true;
-            if (!dup) pick.push_back(it);
-        }
+    auto isDriver = [&](const RssItem &it) { return containsNoCase(String(it.title), last); };
+    auto isTeam = [&](const RssItem &it) {
+        if (containsNoCase(String(it.title), team)) return true;
+        if (tn) for (auto n : tn->names) if (n && containsNoCase(String(it.title), n)) return true;
+        return false;
     };
-    for (int g = 0; g < 3; g++) addGroup(g);
+    auto newest = [](const RssItem *a, const RssItem *b) { return a->published > b->published; };
+
+    std::vector<const RssItem *> mine, general;
+    for (auto &it : items) {
+        if (unwanted(String(it.title))) continue;
+        if (last[0] && (isDriver(it) || isTeam(it))) mine.push_back(&it);
+        else general.push_back(&it);
+    }
+    std::stable_sort(mine.begin(), mine.end(), newest);
+    std::stable_sort(general.begin(), general.end(), newest);
+
+    std::vector<const RssItem *> pick;
+    auto add = [&](const RssItem *it) {
+        if (pick.size() >= MAX_HEADLINES) return;
+        for (auto *q : pick) if (sameStory(q->title, it->title)) return;
+        pick.push_back(it);
+    };
+    // Driver and team stories, newest first, but make sure the driver gets at least one.
+    for (auto *it : mine) if (isDriver(*it)) { add(it); break; }
+    for (auto *it : mine) add(it);
+    for (auto *it : general) add(it);
+    std::stable_sort(pick.begin(), pick.end(), newest);
+    Serial.printf("[news] %d driver/team + %d general stories -> showing %d\n", (int)mine.size(), (int)general.size(), (int)pick.size());
 
     Lock l;
-    app.status.newsCount = pick.size();
+    if (!app.news.items) return false;
+    app.news.count = pick.size();
     for (size_t i = 0; i < pick.size(); i++) {
-        Headline &h = app.status.news[i];
-        copyStr(h.title, sizeof(h.title), pick[i]->title.c_str());
-        copyStr(h.source, sizeof(h.source), FEEDS[pick[i]->feed].name);
+        Headline &h = app.news.items[i];
+        strlcpy(h.title, pick[i]->title, sizeof(h.title));
+        strlcpy(h.source, pick[i]->source, sizeof(h.source));
+        strlcpy(h.link, pick[i]->link, sizeof(h.link));
+        strlcpy(h.summary, pick[i]->summary, sizeof(h.summary));
         h.published = pick[i]->published;
     }
     app.status.updatedAt = time(nullptr);
+    app.newsVersion++;
     app.statusVersion++;
     return true;
 }
@@ -744,5 +1000,6 @@ static void netTask(void *) {
 }
 
 void netTaskStart() {
+    app.news.items = (Headline *)heap_caps_calloc(MAX_HEADLINES, sizeof(Headline), MALLOC_CAP_SPIRAM);
     xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 }

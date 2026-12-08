@@ -139,6 +139,10 @@ static int drawWrapped(const String &s, int x, int y, int w, int maxLines, int l
 
 static bool showLive = false;
 
+// Top headline, copied out of the shared news list each frame.
+static Headline g_topNews;
+static int g_newsCount = 0;
+
 static void drawStatus(const DriverEntry *d, const StatusData &st, const TeamTheme &t) {
     const int W = fb.width();
     fb.fillScreen(c565(t.bg));
@@ -180,13 +184,13 @@ static void drawStatus(const DriverEntry *d, const StatusData &st, const TeamThe
     fb.drawString(next.length() ? next : "-", 40, 72);
 
     fb.drawFastHLine(6, 92, W - 12, c565(t.line));
-    if (st.newsCount) {
-        int y = drawWrapped(ascii(st.news[0].title), 6, 98, W - 12, 2, 16);
+    if (g_newsCount) {
+        int y = drawWrapped(ascii(g_topNews.title), 6, 98, W - 12, 2, 16);
         fb.setFont(&fonts::DejaVu9);
         fb.setTextColor(c565(t.muted));
-        String meta = String(st.news[0].source);
-        if (st.news[0].published) meta += " | " + agoText(st.news[0].published);
-        if (st.newsCount > 1) meta += "   (+" + String(st.newsCount - 1) + " more)";
+        String meta = String(g_topNews.source);
+        if (g_topNews.published) meta += " | " + agoText(g_topNews.published);
+        if (g_newsCount > 1) meta += "   (+" + String(g_newsCount - 1) + " more)";
         fb.drawString(meta, 6, y + 2);
     }
 }
@@ -317,7 +321,8 @@ static void logChanges() {
         const StatusData &s = app.status;
         if (d) Serial.printf("[status] %s %s #%d (%s) champ P%d %.0f pts %d wins\n", d->first, d->last, d->number, d->team, d->champPos, d->points, d->wins);
         Serial.printf("[status] last: %s | %s   next: %s  season over: %d\n", s.lastRaceResult, s.lastRaceDetail, s.nextRaceName, s.seasonFinished);
-        for (int i = 0; i < s.newsCount; i++) Serial.printf("[news]   %s (%s)\n", s.news[i].title, s.news[i].source);
+        for (int i = 0; app.news.items && i < app.news.count; i++)
+            Serial.printf("[news]   %s (%s)\n", app.news.items[i].title, app.news.items[i].source);
     }
     if (app.liveVersion != seenLive) {
         seenLive = app.liveVersion;
@@ -429,6 +434,8 @@ void loop() {
         if (pd) { d = *pd; haveDriver = true; }
         st = app.status;
         L = app.live;
+        g_newsCount = app.news.items ? app.news.count : 0;
+        if (g_newsCount) g_topNews = app.news.items[0];
     }
     // A real race starting switches to the live view by itself.
     static bool wasLive = false;

@@ -7,6 +7,7 @@
  *--------------------------------------------------------------*/
 
 #include <Wire.h>
+#include "touch_watchdog.h"
 
 constexpr int TOUCH_SCL = 20;
 constexpr int TOUCH_SDA = 19;
@@ -94,6 +95,19 @@ static void pca9557_set_state(uint8_t pin, bool high)
  * @return Nothing.
  * @note Called once before the first GT911 transaction.
  */
+// Pulse the GT911 reset (expander IO0) with its INT line (IO1) held low so it comes back at 0x5D,
+// then release INT. Used at start-up and by the touch watchdog.
+static void gt911_reset()
+{
+    pca9557_set_mode(1, false);
+    pca9557_set_state(0, false);
+    pca9557_set_state(1, false);
+    delay(20);
+    pca9557_set_state(0, true);
+    delay(100);
+    pca9557_set_mode(1, true);
+}
+
 void touch_init()
 {
     // Same sequence as Elecrow's V3.0 example (PCA9557 library reset() + setMode(IO_OUTPUT)):
@@ -103,12 +117,7 @@ void touch_init()
     pca9557_write(PCA9557_OUTPUT, 0xFF);
     pca9557_write(0x02, 0x00);              // polarity: not inverted
     pca9557_write(PCA9557_CONFIG, 0x00);    // all outputs
-    pca9557_set_state(0, false);
-    pca9557_set_state(1, false);
-    delay(20);
-    pca9557_set_state(0, true);
-    delay(100);
-    pca9557_set_mode(1, true);
+    gt911_reset();
 }
 
 /**
@@ -182,12 +191,21 @@ bool touch_touched()
     static uint32_t backoff_until = 0;
     if((int32_t)(now - backoff_until) < 0) return false;
 
+    static TouchWatchdog watchdog;
     uint8_t status = 0;
     if(!gt911_read(GT911_POINT_INFO, &status, 1)) {
         backoff_until = now + 1000;   // controller not answering: try again in a second
         touch_is_pressed = false;
+        if(watchdog.failed(now)) {
+            gt911_reset();
+            GT911_ADDRESS = 0x5D;
+            Wire1.beginTransmission(0x5D);
+            if(Wire1.endTransmission() != 0) GT911_ADDRESS = 0x14;   // latched the other address
+            backoff_until = millis();                                 // try it straight away
+        }
         return false;
     }
+    watchdog.ok();
     if((status & 0x80) == 0) return touch_is_pressed;
 
     const uint8_t point_count = status & 0x0F;

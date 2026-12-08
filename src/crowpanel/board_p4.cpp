@@ -5,6 +5,7 @@
 #if BOARD_P4
 #include <Arduino.h>
 #include <Wire.h>
+#include "touch_watchdog.h"
 #include <WiFi.h>
 #include <esp_lcd_mipi_dsi.h>
 #include <esp_lcd_panel_io.h>
@@ -132,8 +133,8 @@ static void gtClear() {
     Wire.endTransmission();
 }
 
-static void touchInit() {
-    // Reset with INT held low, which selects address 0x5D.
+// Reset with INT held low, which selects address 0x5D. Used at start-up and by the touch watchdog.
+static void gtReset() {
     pinMode(TP_INT, OUTPUT);
     pinMode(TP_RST, OUTPUT);
     digitalWrite(TP_INT, LOW);
@@ -143,6 +144,10 @@ static void touchInit() {
     delay(10);
     pinMode(TP_INT, INPUT);
     delay(50);
+}
+
+static void touchInit() {
+    gtReset();
     Wire.begin(TP_SDA, TP_SCL, 400000);
     String found;
     for (uint8_t a = 1; a < 127; a++) {
@@ -163,19 +168,30 @@ bool boardTouch(int16_t &x, int16_t &y) {
     uint32_t now = millis();
     if (now - lastPoll >= 20 && (int32_t)(now - backoffUntil) >= 0) {
         lastPoll = now;
-        uint8_t status;
+        static TouchWatchdog watchdog;
+        uint8_t status = 0;
         if (!gtRead(0x814E, &status, 1)) {
             backoffUntil = now + 1000;   // controller not answering: try again in a second
             pressed = false;
-        } else if (status & 0x80) {
-            uint8_t n = status & 0x0F;
-            pressed = n > 0 && n <= 5;
-            uint8_t p[7];
-            if (pressed && gtRead(0x814F, p, sizeof(p))) {
-                lx = constrain(p[1] | (p[2] << 8), 0, SCREEN_W - 1);
-                ly = constrain(p[3] | (p[4] << 8), 0, SCREEN_H - 1);
+            if (watchdog.failed(now)) {
+                gtReset();
+                gtAddr = 0x5D;
+                Wire.beginTransmission(0x5D);
+                if (Wire.endTransmission() != 0) gtAddr = 0x14;   // latched the other address
+                backoffUntil = millis();                         // try it straight away
             }
-            gtClear();
+        } else {
+            watchdog.ok();
+            if (status & 0x80) {
+                uint8_t n = status & 0x0F;
+                pressed = n > 0 && n <= 5;
+                uint8_t p[7];
+                if (pressed && gtRead(0x814F, p, sizeof(p))) {
+                    lx = constrain(p[1] | (p[2] << 8), 0, SCREEN_W - 1);
+                    ly = constrain(p[3] | (p[4] << 8), 0, SCREEN_H - 1);
+                }
+                gtClear();
+            }
         }
     }
     x = lx;

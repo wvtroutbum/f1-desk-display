@@ -4,6 +4,7 @@
 #include "app_state.h"
 #include "settings.h"
 #include "teams.h"
+#include "circuits.h"
 #include "ota.h"
 #include "board.h"
 #include "bootinfo.h"
@@ -139,14 +140,22 @@ static String upper(const char *s) {
 
 static lv_obj_t *scrStatus, *scrLive, *scrWifi, *scrText, *scrSettings, *scrUpdate;
 static void openSettings();
+static void openRace();
 static void openLive();
+static void openStory(int index);
 
 // ---------------------------------------------------------------- status screen
 
 static struct {
     lv_obj_t *owner, *chip, *chipLbl, *number, *name, *team;
     lv_obj_t *c1Val, *c1Sub, *c2Val, *c2Sub;
-    lv_obj_t *updated, *newsTitle[MAX_HEADLINES], *newsMeta[MAX_HEADLINES], *newsLine[MAX_HEADLINES + 1];
+    lv_obj_t *latest, *updated, *dot;
+    String indicator;   // what the corner indicator shows now (to skip redundant redraws)
+    lv_obj_t *newsList, *newsMeta[MAX_HEADLINES];    // scrolling headline rows
+    char newsSrc[MAX_HEADLINES][24];
+    time_t newsTime[MAX_HEADLINES];
+    int newsShown;
+    uint32_t newsSeen;
     lv_obj_t *nextName, *hint;
     TeamTheme theme;
 } S;
@@ -198,24 +207,50 @@ static void buildStatus(const TeamTheme &t) {
     statCard(p, 216, 352, t, "CHAMPIONSHIP", &S.c2Val, &S.c2Sub);
 
     // Right: headlines
-    lv_obj_t *latest = text(s, &F_SMALL, t.highlight, 444, 26, "LATEST");
-    spaced(latest);
-    S.updated = text(s, &F_SMALL, t.muted, 600, 26, "", 176);
-    lv_obj_set_style_text_align(S.updated, LV_TEXT_ALIGN_RIGHT, 0);
-    for (int i = 0; i < MAX_HEADLINES; i++) {
-        int y = 54 + i * 96;
-        S.newsLine[i] = box(s, 444, y, 332, 1, t.line);
-        S.newsTitle[i] = text(s, &F_BODY, 0xFFFFFF, 444, y + 10, "", 332);
-        lv_label_set_long_mode(S.newsTitle[i], LV_LABEL_LONG_DOT);   // 2 lines max, then "…"
-        lv_obj_set_height(S.newsTitle[i], SY(44));
-        S.newsMeta[i] = text(s, &F_SMALL, t.muted, 444, y + 60, "", 332);
-    }
-    S.newsLine[MAX_HEADLINES] = box(s, 444, 54 + MAX_HEADLINES * 96, 332, 1, t.line);
+    S.latest = text(s, &F_SMALL, t.highlight, 444, 26, "LATEST", 160);
+    spaced(S.latest);
+    // Corner indicator: coloured dot + state (live, replay, no Wi-Fi, stale data, or last update time).
+    lv_obj_t *ind = lv_obj_create(s);
+    lv_obj_remove_style_all(ind);
+    lv_obj_set_pos(ind, SX(560), SY(22));
+    lv_obj_set_size(ind, SX(216), SY(22));
+    lv_obj_remove_flag(ind, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(ind, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ind, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(ind, SX(7), 0);
+    S.dot = box(ind, 0, 0, 9, 9, t.muted);
+    lv_obj_set_size(S.dot, SY(9), SY(9));
+    lv_obj_set_style_radius(S.dot, LV_RADIUS_CIRCLE, 0);
+    S.updated = text(ind, &F_SMALL, t.muted, 0, 0, "");
+    spaced(S.updated, 1);
+    S.indicator = "";
+    // Headlines: three rows visible, swipe up for the rest, tap one to open it.
+    S.newsList = lv_obj_create(s);
+    lv_obj_remove_style_all(S.newsList);
+    lv_obj_set_pos(S.newsList, SX(444), SY(54));
+    lv_obj_set_size(S.newsList, SX(332), SY(288));
+    lv_obj_set_flex_flow(S.newsList, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(S.newsList, LV_DIR_VER);
+    lv_obj_set_scroll_snap_y(S.newsList, LV_SCROLL_SNAP_START);
+    lv_obj_set_scrollbar_mode(S.newsList, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(S.newsList, SX(4), LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(S.newsList, SX(2), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(S.newsList, lv_color_hex(t.highlight), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(S.newsList, LV_OPA_70, LV_PART_SCROLLBAR);
+    box(s, 444, 342, 332, 1, t.line);
+    S.newsShown = 0;
+    S.newsSeen = UINT32_MAX;   // fill the rows on the next update
 
+    // Next race card: tap for the race details screen.
     lv_obj_t *nb = box(s, 444, 404, 332, 56, t.card, 10);
+    lv_obj_add_flag(nb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(nb, lv_color_mix(lv_color_hex(0xFFFFFF), lv_color_hex(t.card), LV_OPA_10), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(nb, [](lv_event_t *) { openRace(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_add_event_cb(nb, [](lv_event_t *) { openSettings(); }, LV_EVENT_LONG_PRESSED, nullptr);
     lv_obj_t *nl = text(nb, &F_SMALL, t.muted, 14, 8, "NEXT RACE");
     spaced(nl);
-    S.nextName = text(nb, &F_BODY, 0xFFFFFF, 14, 26, "", 306);
+    S.nextName = text(nb, &F_BODY, 0xFFFFFF, 14, 26, "", 290);
+    text(nb, &F_ICON, t.muted, 306, 16, LV_SYMBOL_RIGHT);
 
     S.hint = nullptr;
     lv_obj_t *old = scrStatus;
@@ -223,6 +258,42 @@ static void buildStatus(const TeamTheme &t) {
     if (old) {
         if (lv_screen_active() == old) lv_screen_load(s);
         lv_obj_delete(old);
+    }
+}
+
+static void newsRowEvent(lv_event_t *e) {
+    lv_event_code_t c = lv_event_get_code(e);
+    if (c == LV_EVENT_LONG_PRESSED) openSettings();
+    else if (c == LV_EVENT_SHORT_CLICKED) openStory((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void buildNewsRows() {
+    const TeamTheme &t = S.theme;
+    lv_obj_clean(S.newsList);
+    S.newsShown = 0;
+    for (int i = 0; i < MAX_HEADLINES; i++) {
+        char title[160];
+        {
+            Lock l;
+            if (!app.news.items || i >= app.news.count) break;
+            const Headline &h = app.news.items[i];
+            strlcpy(title, h.title, sizeof(title));
+            strlcpy(S.newsSrc[i], h.source, sizeof(S.newsSrc[i]));
+            S.newsTime[i] = h.published;
+        }
+        lv_obj_t *row = lv_obj_create(S.newsList);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, lv_pct(100), SY(96));
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0xFFFFFF), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(row, LV_OPA_10, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(row, newsRowEvent, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_add_event_cb(row, newsRowEvent, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+        box(row, 0, 0, 332, 1, t.line);
+        lv_obj_t *tl = text(row, &F_BODY, 0xFFFFFF, 0, 10, title, 318);
+        lv_obj_set_height(tl, SY(44));   // 2 lines max, then "…"
+        S.newsMeta[i] = text(row, &F_SMALL, t.muted, 0, 60, "", 318);
+        S.newsShown = i + 1;
     }
 }
 
@@ -253,6 +324,8 @@ static void updateStatus() {
         lv_label_set_text(S.name, settings.driverNumber ? "Loading…" : "Pick a driver");
         lv_label_set_text(S.team, "Hold the screen for Settings");
     }
+    // Headlines follow the chosen driver and team (see fetchNews).
+    lv_label_set_text(S.latest, haveDriver ? ("NEWS · " + upper(d.last)).c_str() : "LATEST");
 
     if (st.valid) {
         lv_label_set_text(S.c1Val, st.lastRaceResult);
@@ -279,19 +352,277 @@ static void updateStatus() {
         lv_obj_remove_flag(S.chip, LV_OBJ_FLAG_HIDDEN);
     } else lv_obj_add_flag(S.chip, LV_OBJ_FLAG_HIDDEN);
 
-    for (int i = 0; i < MAX_HEADLINES; i++) {
-        bool has = i < st.newsCount;
-        lv_label_set_text(S.newsTitle[i], has ? st.news[i].title : "");
-        String meta = has ? String(st.news[i].source) : "";
-        if (has && st.news[i].published) meta += " · " + fmtAgo(st.news[i].published);
+    uint32_t nv;
+    { Lock l; nv = app.newsVersion; }
+    if (nv != S.newsSeen) { S.newsSeen = nv; buildNewsRows(); }
+    for (int i = 0; i < S.newsShown; i++) {
+        String meta = S.newsSrc[i];
+        if (S.newsTime[i]) meta += " · " + fmtAgo(S.newsTime[i]);
         lv_label_set_text(S.newsMeta[i], meta.c_str());
     }
-    if (st.updatedAt) lv_label_set_text(S.updated, ("Updated " + fmtLocal(st.updatedAt, "%l:%M %p")).c_str());
 
     String next = st.nextRaceName;
     if (st.nextRaceTime) next += " · " + fmtLocal(st.nextRaceTime, "%a %b %e, %l:%M %p");
     else if (!next.length()) next = "—";
     lv_label_set_text(S.nextName, next.c_str());
+}
+
+// The corner indicator on the main screen, most important state first.
+static void updateIndicator() {
+    if (!S.dot) return;
+    bool live, replayPlaying;
+    time_t updatedAt;
+    {
+        Lock l;
+        live = app.live.active;
+        replayPlaying = app.live.replay;
+        updatedAt = app.status.updatedAt;
+    }
+    time_t now = time(nullptr);
+    const uint32_t GREEN = 0x2BD46A, AMBER = 0xFFB020, GREY = 0x8A8A8A;
+    String label;
+    uint32_t dot, color = 0xFFFFFF;
+    if (WiFi.status() != WL_CONNECTED) { label = "NO WI-FI"; dot = LIVE_RED; }
+    else if (live && !replayPlaying) { label = "LIVE"; dot = LIVE_RED; }
+    else if (settings.replayMode) { label = replayPlaying ? "REPLAY PLAYING" : "REPLAY ON"; dot = AMBER; }
+    else if (!updatedAt) { label = "LOADING…"; dot = GREY; color = S.theme.muted; }
+    else if (now - updatedAt > 45 * 60) { label = "NO DATA SINCE " + fmtLocal(updatedAt, "%l:%M %p"); dot = AMBER; }
+    else { label = "UPDATED " + fmtLocal(updatedAt, "%l:%M %p"); dot = GREEN; color = S.theme.muted; }
+    label.trim();
+    label.replace("  ", " ");
+    String key = label + String(dot) + String(color);
+    if (key == S.indicator) return;
+    S.indicator = key;
+    lv_label_set_text(S.updated, label.c_str());
+    lv_obj_set_style_text_color(S.updated, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_color(S.dot, lv_color_hex(dot), 0);
+}
+
+// ---------------------------------------------------------------- story screen
+
+static lv_obj_t *scrStory;
+
+static void onStoryBack(lv_event_t *) { uiShowStatus(); }
+
+// One headline full size: outlet, time, title, the feed's summary if it has one, and a QR code
+// of the article link so it can be read on a phone.
+static void openStory(int index) {
+    static Headline h;
+    {
+        Lock l;
+        if (!app.news.items || index >= app.news.count) return;
+        h = app.news.items[index];
+    }
+    const TeamTheme &t = S.theme;
+    bool hasLink = h.link[0] != 0;
+
+    lv_obj_t *s = newScreen(0x111111);
+    lv_obj_add_event_cb(s, onStoryBack, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_t *hdr = box(s, 0, 0, 800, 64, 0x1C1C1C);
+    box(s, 0, 64, 800, 3, t.accent);
+    button(hdr, 16, 8, 48, 48, LV_SYMBOL_LEFT, 0x2A2A2A, 0xFFFFFF, onStoryBack, nullptr, &F_ICON);
+    lv_obj_t *ht = text(hdr, &F_SMALL, t.highlight, 80, 24, lv_label_get_text(S.latest));
+    spaced(ht);
+
+    lv_obj_t *col = lv_obj_create(s);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_pos(col, SX(24), SY(88));
+    lv_obj_set_size(col, SX(hasLink ? 492 : 752), SY(380));
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(col, SY(14), 0);
+    lv_obj_set_scroll_dir(col, LV_DIR_VER);
+
+    String meta = upper(h.source);
+    if (h.published) meta += " · " + upper(fmtAgo(h.published).c_str());
+    lv_obj_t *m = text(col, &F_SMALL, t.muted, 0, 0, meta.c_str());
+    spaced(m, 1);
+    lv_obj_t *tl = text(col, &F_HEAD, 0xFFFFFF, 0, 0, h.title);
+    lv_obj_set_width(tl, lv_pct(100));
+    lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
+    if (h.summary[0]) {
+        lv_obj_t *sm = text(col, &F_BODY, 0xD8D8D8, 0, 0, h.summary);
+        lv_obj_set_width(sm, lv_pct(100));
+        lv_label_set_long_mode(sm, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_line_space(sm, SY(4), 0);
+    }
+
+    if (hasLink) {
+        lv_obj_t *card = box(s, 540, 96, 236, 236, 0xFFFFFF, 12);
+        lv_obj_set_size(card, SY(236), SY(236));   // keep it square on any screen
+        lv_obj_t *qr = lv_qrcode_create(card);
+        lv_qrcode_set_size(qr, SY(216));
+        lv_qrcode_set_dark_color(qr, lv_color_hex(0x000000));
+        lv_qrcode_set_light_color(qr, lv_color_hex(0xFFFFFF));
+        lv_qrcode_update(qr, h.link, strlen(h.link));
+        lv_obj_center(qr);
+        lv_obj_t *cap = text(s, &F_SMALL, 0xA8A8A8, 540, 344, "Scan with your phone\nto read the full story");
+        lv_obj_set_width(cap, SY(236));
+        lv_obj_set_style_text_align(cap, LV_TEXT_ALIGN_CENTER, 0);
+    }
+
+    lv_obj_t *old = scrStory;
+    scrStory = s;
+    lv_screen_load(s);
+    if (old) lv_obj_delete(old);
+}
+
+// ---------------------------------------------------------------- race details screen
+
+static lv_obj_t *scrRace;
+static uint32_t raceShownVersion;
+
+static void onRaceBack(lv_event_t *) { uiShowStatus(); }
+
+static lv_obj_t *factTile(lv_obj_t *parent, int x, int y, int w, const char *label, const String &value) {
+    lv_obj_t *c = box(parent, x, y, w, 62, 0x1C1C1C, 10);
+    lv_obj_t *l = text(c, &F_SMALL, 0x8A8A8A, 12, 8, label);
+    spaced(l, 1);
+    text(c, &F_LARGE, 0xFFFFFF, 12, 28, value.c_str(), w - 20);
+    return c;
+}
+
+// Track facts, the weekend schedule in local time, and the chosen driver's record at this track.
+static void openRace() {
+    static RaceInfo *rp = (RaceInfo *)heap_caps_calloc(1, sizeof(RaceInfo), MALLOC_CAP_SPIRAM);
+    if (!rp) return;
+    RaceInfo &r = *rp;
+    DriverEntry d{};
+    bool haveDriver = false;
+    {
+        Lock l;
+        r = app.race;
+        raceShownVersion = app.raceVersion;
+        const DriverEntry *pd = findDriver(settings.driverNumber);
+        if (pd) { d = *pd; haveDriver = true; }
+    }
+    const TeamTheme &t = S.theme;
+    time_t now = time(nullptr);
+
+    lv_obj_t *s = newScreen(0x111111);
+    lv_obj_add_event_cb(s, onRaceBack, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_t *hdr = box(s, 0, 0, 800, 64, 0x1C1C1C);
+    box(s, 0, 64, 800, 3, t.accent);
+    button(hdr, 16, 8, 48, 48, LV_SYMBOL_LEFT, 0x2A2A2A, 0xFFFFFF, onRaceBack, nullptr, &F_ICON);
+
+    if (!r.valid) {
+        lv_obj_t *ht = text(hdr, &F_SMALL, t.highlight, 80, 24, "NEXT RACE");
+        spaced(ht);
+        text(s, &F_BODY, 0xA8A8A8, 24, 96, "Race details are still loading. Try again in a minute.");
+    } else {
+        String head;
+        if (r.past) head = "LAST RACE · " + String(r.season + 1) + " CALENDAR NOT OUT YET";
+        else head = "NEXT RACE · ROUND " + String(r.round) + " · " + String(r.season);
+        lv_obj_t *ht = text(hdr, &F_SMALL, t.highlight, 80, 24, head.c_str(), 520);
+        spaced(ht);
+        // Countdown to lights out
+        time_t raceAt = r.sessionCount ? r.sessions[r.sessionCount - 1].when : 0;
+        if (!r.past && raceAt > now) {
+            long sec = (long)(raceAt - now);
+            String in = sec >= 2 * 86400 ? "IN " + String(sec / 86400) + " DAYS"
+                      : sec >= 3600     ? "IN " + String(sec / 3600) + " HOURS"
+                                        : "IN " + String(max(1L, sec / 60)) + " MIN";
+            lv_obj_t *cd = text(hdr, &F_SMALL, 0xFFFFFF, 600, 24, in.c_str(), 176);
+            lv_obj_set_style_text_align(cd, LV_TEXT_ALIGN_RIGHT, 0);
+            spaced(cd);
+        }
+
+        // ---- left: the track
+        text(s, &F_HEAD, 0xFFFFFF, 24, 82, r.name, 372);
+        text(s, &F_BODY, 0xD8D8D8, 24, 120, r.circuitName, 372);
+        text(s, &F_BODY, 0x8A8A8A, 24, 142, (String(r.locality) + " · " + r.country).c_str(), 372);
+
+        const CircuitFacts *f = circuitFacts(r.circuitId);
+        if (f) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.3f km", f->lengthKm);
+            factTile(s, 24, 176, 180, "LAP LENGTH", buf);
+            snprintf(buf, sizeof(buf), "%.1f km", f->lengthKm * f->laps);
+            factTile(s, 216, 176, 180, "RACE DISTANCE", buf);
+            factTile(s, 24, 250, 116, "LAPS", String(f->laps));
+            factTile(s, 152, 250, 116, "TURNS", String(f->turns));
+            factTile(s, 280, 250, 116, "FIRST GP", String(f->firstGp));
+            lv_obj_t *rc = box(s, 24, 324, 372, 80, 0x1C1C1C, 10);
+            lv_obj_t *rl = text(rc, &F_SMALL, 0x8A8A8A, 12, 8, "LAP RECORD");
+            spaced(rl, 1);
+            if (f->lapRecord[0]) {
+                text(rc, &F_LARGE, 0xFFFFFF, 12, 26, f->lapRecord);
+                text(rc, &F_BODY, 0xA8A8A8, 12, 52, f->recordBy, 350);
+            } else text(rc, &F_BODY, 0xA8A8A8, 12, 32, "New circuit, no record yet", 350);
+        } else {
+            text(s, &F_BODY, 0x8A8A8A, 24, 186, "No track facts for this circuit yet.", 372);
+        }
+
+        box(s, 408, 84, 1, 380, 0x2A2A2A);
+
+        // ---- right top: weekend schedule, local time
+        lv_obj_t *wl = text(s, &F_SMALL, t.highlight, 424, 82, r.past ? "RACE WEEKEND" : "RACE WEEKEND · YOUR TIME");
+        spaced(wl);
+        int nextIdx = -1;
+        for (int i = 0; i < r.sessionCount; i++)
+            if (r.sessions[i].when + 3600 > now) { nextIdx = i; break; }
+        for (int i = 0; i < r.sessionCount; i++) {
+            const RaceSession &rs = r.sessions[i];
+            int y = 104 + i * 26;
+            bool done = rs.when + 3600 <= now;
+            uint32_t c = i == nextIdx ? t.highlight : done ? 0x6A6A6A : 0xFFFFFF;
+            text(s, i == r.sessionCount - 1 ? &F_LARGE : &F_BODY, c, 424, y - (i == r.sessionCount - 1 ? 3 : 0), rs.name, 140);
+            lv_obj_t *tm = text(s, &F_BODY, done ? 0x6A6A6A : 0xD8D8D8, 560, y,
+                                fmtLocal(rs.when, "%a %b %e · %l:%M %p").c_str(), 216);
+            lv_obj_set_style_text_align(tm, LV_TEXT_ALIGN_RIGHT, 0);
+        }
+
+        // ---- right bottom: the driver's record here
+        int y0 = 104 + max(r.sessionCount, 5) * 26 + 10;
+        box(s, 424, y0 - 6, 352, 1, 0x2A2A2A);
+        String who = haveDriver ? upper(d.last) + " AT THIS TRACK" : "YOUR DRIVER AT THIS TRACK";
+        lv_obj_t *dl = text(s, &F_SMALL, t.highlight, 424, y0, who.c_str(), 352);
+        spaced(dl);
+        if (!haveDriver) {
+            text(s, &F_BODY, 0xA8A8A8, 424, y0 + 24, "Pick a driver in Settings.", 352);
+        } else if (!r.historyValid) {
+            text(s, &F_BODY, 0xA8A8A8, 424, y0 + 24, "Loading…", 352);
+        } else if (!r.starts) {
+            text(s, &F_BODY, 0xD8D8D8, 424, y0 + 24, ("First race here for " + String(d.first) + " " + d.last + ".").c_str(), 352);
+        } else {
+            struct { const char *label; String val; } stats[] = {
+                {"STARTS", String(r.starts)}, {"WINS", String(r.wins)},
+                {"PODIUMS", String(r.podiums)}, {"BEST", r.bestFinish ? "P" + String(r.bestFinish) : String("—")},
+            };
+            for (int i = 0; i < 4; i++) {
+                int x = 424 + i * 88;
+                text(s, &F_LARGE, 0xFFFFFF, x, y0 + 20, stats[i].val.c_str());
+                lv_obj_t *sl = text(s, &F_SMALL, 0x8A8A8A, x, y0 + 46, stats[i].label);
+                spaced(sl, 1);
+            }
+            // Year-by-year, newest first; scrolls if it doesn't fit.
+            int ly = y0 + 70;
+            lv_obj_t *list = lv_obj_create(s);
+            lv_obj_remove_style_all(list);
+            lv_obj_set_pos(list, SX(424), SY(ly));
+            lv_obj_set_size(list, SX(352), SY(472 - ly));
+            lv_obj_set_scroll_dir(list, LV_DIR_VER);
+            lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+            lv_obj_set_style_width(list, SX(3), LV_PART_SCROLLBAR);
+            lv_obj_set_style_bg_color(list, lv_color_hex(t.highlight), LV_PART_SCROLLBAR);
+            lv_obj_set_style_bg_opa(list, LV_OPA_70, LV_PART_SCROLLBAR);
+            for (int i = 0; i < r.rowCount; i++) {
+                const HistoryRow &h = r.rows[i];
+                int y = i * 26;
+                text(list, &F_BODY, 0x8A8A8A, 0, y, String(h.season).c_str());
+                text(list, &F_BODY, 0xD8D8D8, 52, y, h.team, 150);
+                String grid = h.grid ? "from P" + String(h.grid) : String("from pits");
+                text(list, &F_BODY, 0x8A8A8A, 210, y, grid.c_str(), 90);
+                bool podium = h.result[0] == 'P' && atoi(h.result + 1) <= 3;
+                lv_obj_t *res = text(list, &F_BODY, podium ? t.highlight : 0xFFFFFF, 290, y, h.result, 54);
+                lv_obj_set_style_text_align(res, LV_TEXT_ALIGN_RIGHT, 0);
+            }
+        }
+    }
+
+    lv_obj_t *old = scrRace;
+    scrRace = s;
+    lv_screen_load(s);
+    if (old) lv_obj_delete(old);
 }
 
 // ---------------------------------------------------------------- live screen
@@ -954,6 +1285,20 @@ void uiTick() {
         // A real session just started: jump to the live screen (replay waits for a tap).
         if (liveActive && !liveReplay && !wasLive && lv_screen_active() == scrStatus) openLive();
         wasLive = liveActive;
+    }
+    static uint32_t lastIndicator = 0;
+    if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); }
+    // Race details arrived or changed while the race screen is open: redraw it.
+    if (scrRace && lv_screen_active() == scrRace) {
+        uint32_t rv;
+        { Lock l; rv = app.raceVersion; }
+        if (rv != raceShownVersion) openRace();
+    }
+    // After a minute without a touch: close an open story, and scroll the headlines back to the top.
+    if (lv_display_get_inactive_time(nullptr) > 60000) {
+        if ((scrStory && lv_screen_active() == scrStory) || (scrRace && lv_screen_active() == scrRace)) uiShowStatus();
+        else if (lv_screen_active() == scrStatus && lv_obj_get_scroll_y(S.newsList) > 0)
+            lv_obj_scroll_to_y(S.newsList, 0, LV_ANIM_ON);
     }
     if (ov != seenOta) {
         seenOta = ov;
