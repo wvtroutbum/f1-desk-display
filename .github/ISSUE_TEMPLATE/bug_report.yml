@@ -1,0 +1,61 @@
+name: Bug report
+description: Something on the display is wrong or broken
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A good bug report lets someone else make the problem happen again. A photo of the
+        screen is worth a paragraph.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      placeholder: "The countdown on Next Race says 3 days but the race is tomorrow."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      description: Steps, starting from the main screen. Say "it just happened" if you don't know.
+      placeholder: |
+        1. Hold the screen to open Settings
+        2. Change time zone to US Pacific
+        3. Go back: the countdown is wrong
+  - type: dropdown
+    id: display
+    attributes:
+      label: Which display?
+      options:
+        - 7" CrowPanel
+        - 9" CrowPanel Advance
+        - T-Display test board
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Firmware version
+      description: Settings → Software update shows it, e.g. 1.0.3
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often?
+      options:
+        - Every time
+        - Sometimes
+        - Once so far
+  - type: textarea
+    id: extra
+    attributes:
+      label: Photos, serial log, anything else
+      description: If the display was plugged into a computer, paste the log here (remove any Wi-Fi details).
+      render: text

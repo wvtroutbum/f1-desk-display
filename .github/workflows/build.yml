@@ -1,0 +1,65 @@
+# Build check: compiles the firmware for every board on each pull request and push.
+# A green tick means every board still builds; it does not mean the change was tested on a display.
+# Each run also keeps the built firmware for 14 days (Summary page -> Artifacts), so a pull
+# request can be flashed and tried without building it yourself.
+name: Build check
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.env }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [crowpanel7, crowpanel9, crowpanel9-v1, tdisplay-test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ matrix.env }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build ${{ matrix.env }}
+        run: |
+          # The real include/test_config.h holds Wi-Fi details and is never committed; CI uses the template.
+          cp include/test_config.example.h include/test_config.h
+          pio run -e ${{ matrix.env }}
+
+      - name: Size report
+        run: |
+          echo "### ${{ matrix.env }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -l .pio/build/${{ matrix.env }}/firmware*.bin | awk '{print $5, $9}' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.env }}
+          path: |
+            .pio/build/${{ matrix.env }}/firmware.bin
+            .pio/build/${{ matrix.env }}/firmware.factory.bin
+            .pio/build/${{ matrix.env }}/firmware.elf
+          retention-days: 14

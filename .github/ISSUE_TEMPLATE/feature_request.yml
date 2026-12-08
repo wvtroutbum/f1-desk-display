@@ -1,0 +1,48 @@
+name: Feature request
+description: Ask for something new on the display
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the **problem or wish**, not only the solution. Whoever builds it may find a
+        simpler way to get you what you want. A sketch or photo helps a lot (paste or drag it in).
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like?
+      description: One or two sentences, from the point of view of someone looking at the display.
+      placeholder: "When a race weekend starts, I'd like to see the qualifying grid so I know where my driver starts."
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why does it matter?
+      description: What would you do with it, or what is annoying today?
+  - type: textarea
+    id: done
+    attributes:
+      label: How will we know it's done?
+      description: "Acceptance criteria: a short checklist someone can test on the real display."
+      placeholder: |
+        - [ ] Grid shows from the end of qualifying until the race starts
+        - [ ] My driver's row is highlighted
+        - [ ] Works on the 7" and the 9"
+    validations:
+      required: true
+  - type: dropdown
+    id: displays
+    attributes:
+      label: Which displays?
+      multiple: true
+      options:
+        - 7" CrowPanel
+        - 9" CrowPanel Advance
+        - T-Display test board
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Sketches, links to data sources, examples from apps or websites you like.

@@ -3,13 +3,17 @@
 A 7" touchscreen desk display that follows one Formula 1 driver: championship position, last
 result, headlines and the next race between races, and live timing during races. Colours follow
 the driver's team. Built for the **Elecrow CrowPanel 7.0" ESP32-S3 HMI** (800×480, capacitive
-touch, V3.0 board).
+touch, V3.0 board), with a 9" version for the **CrowPanel Advance 9.0" ESP32-P4** on the way.
+
+**Want to help?** Start with the [starter guide](docs/STARTER_GUIDE.md), then
+[how we work](CONTRIBUTING.md) and [how the firmware works](docs/ARCHITECTURE.md).
 
 ## What's on the screen
 
 | Screen | Shows | How to get there |
 | --- | --- | --- |
-| Status | Car number, name, team; last race result; championship position and points; 3 headlines (driver stories first); next race | Default |
+| Status | Car number, name, team; last race result; championship position and points; Headlines about your driver and team (scroll, tap one for the story and a QR code); next race | Default |
+| Race details | Track facts, the weekend schedule in your time zone, your driver's history at the track | Tap Next Race |
 | Live | Position, gap, tyre and stops, speed and gear, throttle/brake, top-3 timing, race-control messages | Opens on its own when a race starts; tap the status screen while one is running |
 | Settings | Driver, name on screen, time zone, mph/km/h, brightness, Wi-Fi, test mode, live-timing account, updates | Hold the screen about half a second |
 | Wi-Fi setup | Nearby 2.4 GHz networks + on-screen keyboard | First boot, lost network, or Settings → Wi-Fi |
@@ -79,7 +83,9 @@ over-the-air updates keep working.
 | `src/settings.cpp` | Saved settings (NVS) and time zones |
 | `src/teams.h` | Team colour themes — edit freely |
 | `src/crowpanel/fonts/` | Titillium Web, converted with `lv_font_conv` (SIL Open Font License) |
-| `include/board.h`, `include/touch.h`, `patches/`, `scripts/patch_lovyangfx.py` | Display/touch setup from Elecrow's V3.0 PlatformIO example |
+| `src/crowpanel/board_s3.cpp`, `board_p4.cpp`, `include/board.h` | Display and touch for the 7" and 9" boards |
+| `patches/`, `scripts/patch_lovyangfx.py` | 7" display driver fixes from Elecrow's V3.0 PlatformIO example |
+| `docs/` | Architecture and starter guides |
 | `partitions_ota.csv` | Two 1.9 MB app slots so updates can be installed safely |
 
 ## Notes
