@@ -13,9 +13,6 @@
 #include "ui.h"
 #include "bootinfo.h"
 
-LGFX lcd;
-#include "touch.h"   // Elecrow's GT911 + PCA9557 helper (uses lcd and Wire1)
-
 AppState app;
 
 static uint32_t tickGet() { return millis(); }
@@ -24,16 +21,17 @@ static uint32_t tickGet() { return millis(); }
 // them into the other buffer after a swap), so a small change no longer rewrites all 768 KB of
 // PSRAM. Swap buffers once per refresh, on the last area.
 static void flushCb(lv_display_t *disp, const lv_area_t *, uint8_t *px) {
-    if (lv_display_flush_is_last(disp)) lcd.bus.presentFrameBuffer(px);
+    if (lv_display_flush_is_last(disp)) boardPresent(px);
     lv_display_flush_ready(disp);
 }
 
 static void touchCb(lv_indev_t *, lv_indev_data_t *data) {
+    int16_t x, y;
     data->state = LV_INDEV_STATE_RELEASED;
-    if (touch_touched()) {
+    if (boardTouch(x, y)) {
         data->state = LV_INDEV_STATE_PRESSED;
-        data->point.x = touch_last_x;
-        data->point.y = touch_last_y;
+        data->point.x = x;
+        data->point.y = y;
     }
 }
 
@@ -56,36 +54,32 @@ void setup() {
     applyTimeZone();
     bootInfoInit();
 
-    // Display + touch bring-up, same order as Elecrow's V3.0 example: expander/touch reset
-    // first, then the RGB panel.
-    Wire1.begin(I2C_SDA, I2C_SCL);
-    Wire1.setClock(400000);
-    touch_init();
-    if (!lcd.begin()) Serial.println("lcd.begin() failed");
-    delay(200);
-    Wire1.end();
-    delay(10);
-    Wire1.begin(I2C_SDA, I2C_SCL);
-    Wire1.setClock(400000);
-
+    boardInit();
     lv_init();
     lv_tick_set_cb(tickGet);
-    touch_probe();
 
     lv_display_t *disp = lv_display_create(SCREEN_W, SCREEN_H);
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
     lv_display_set_flush_cb(disp, flushCb);
-    lv_display_set_buffers(disp, lcd.bus.getFrameBuffer(0), lcd.bus.getFrameBuffer(1),
+    lv_display_set_buffers(disp, boardFrameBuffer(0), boardFrameBuffer(1),
                            SCREEN_W * SCREEN_H * 2, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_indev_t *tp = lv_indev_create();
     lv_indev_set_type(tp, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(tp, touchCb);
 
-    ledcAttach(BACKLIGHT_PIN, 5000, 8);
     uiApplyBrightness();
     uiInit();
 
+    boardBeforeWifi();
     WiFi.mode(WIFI_STA);
+#if BOARD_P4
+    {   // Wi-Fi runs on the ESP32-C6; its firmware must be compatible with ours.
+        uint32_t hm, hn, hp, sm, sn, sp;
+        hostedGetHostVersion(&hm, &hn, &hp);
+        hostedGetSlaveVersion(&sm, &sn, &sp);
+        Serial.printf("[wifi] ESP-Hosted: P4 %u.%u.%u, C6 %u.%u.%u\n", hm, hn, hp, sm, sn, sp);
+    }
+#endif
     WiFi.setAutoReconnect(true);
     if (haveSavedWifi()) WiFi.begin();
     else uiShowWifiSetup("Welcome! Pick your home Wi-Fi to get started.");

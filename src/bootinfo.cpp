@@ -94,8 +94,13 @@ void bootInfoInit() {
         esp_core_dump_summary_t *s = (esp_core_dump_summary_t *)calloc(1, sizeof(esp_core_dump_summary_t));
         if (s && esp_core_dump_get_summary(s) == ESP_OK) {
             int n = snprintf(b.crash, sizeof(b.crash), "%.15s @ 0x%08lx |", s->exc_task, (unsigned long)s->exc_pc);
+#if CONFIG_IDF_TARGET_ARCH_RISCV   // ESP32-P4: no backtrace in the summary; keep return address and cause
+            snprintf(b.crash + n, sizeof(b.crash) - n, " ra 0x%08lx cause %lu", (unsigned long)s->ex_info.ra,
+                     (unsigned long)s->ex_info.mcause);
+#else
             for (uint32_t i = 0; i < s->exc_bt_info.depth && i < 16 && n > 0 && n < (int)sizeof(b.crash) - 11; i++)
                 n += snprintf(b.crash + n, sizeof(b.crash) - n, " 0x%08lx", (unsigned long)s->exc_bt_info.bt[i]);
+#endif
         }
         free(s);
         esp_core_dump_image_erase();

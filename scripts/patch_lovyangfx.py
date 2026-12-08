@@ -6,6 +6,9 @@ Import("env")
 
 SetOption("num_jobs", 4)
 
+if "LovyanGFX" not in str(env.GetProjectOption("lib_deps", "")):
+    Return()   # this build doesn't use LovyanGFX (the 9" P4 board)
+
 project_dir = Path(env.subst("$PROJECT_DIR"))
 library_dir = Path(env.subst("$PROJECT_LIBDEPS_DIR")) / env.subst("$PIOENV") / "LovyanGFX"
 driver_dir = library_dir / "src" / "lgfx" / "v1" / "platforms" / "esp32s3"
