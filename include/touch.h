@@ -19,7 +19,7 @@ constexpr int TOUCH_MAP_Y2 = 0;
 constexpr uint8_t PCA9557_ADDRESS = 0x18;
 constexpr uint8_t PCA9557_OUTPUT = 0x01;
 constexpr uint8_t PCA9557_CONFIG = 0x03;
-constexpr uint8_t GT911_ADDRESS = 0x5D;
+uint8_t GT911_ADDRESS = 0x5D;   // 0x5D or 0x14, picked by touch_init()
 constexpr uint16_t GT911_POINT_INFO = 0x814E;
 constexpr uint16_t GT911_FIRST_POINT = 0x814F;
 
@@ -96,15 +96,37 @@ static void pca9557_set_state(uint8_t pin, bool high)
  */
 void touch_init()
 {
-    pca9557_write(PCA9557_CONFIG, 0xFF);
-    pca9557_set_mode(0, false);
-    pca9557_set_mode(1, false);
+    // Same sequence as Elecrow's V3.0 example (PCA9557 library reset() + setMode(IO_OUTPUT)):
+    // every expander pin an output, driven high, then pulse IO0 (reset) with IO1 (GT911 INT)
+    // low so the controller comes up at 0x5D. Pins 2-7 must stay driven high: left floating
+    // as inputs, the GT911 never answers. Must run before lcd.begin().
+    pca9557_write(PCA9557_OUTPUT, 0xFF);
+    pca9557_write(0x02, 0x00);              // polarity: not inverted
+    pca9557_write(PCA9557_CONFIG, 0x00);    // all outputs
     pca9557_set_state(0, false);
     pca9557_set_state(1, false);
     delay(20);
     pca9557_set_state(0, true);
     delay(100);
     pca9557_set_mode(1, true);
+}
+
+/**
+ * @brief Find the GT911 (0x5D, or 0x14 if it latched the other address) and log the bus.
+ * @note Called once after the display is up.
+ */
+void touch_probe()
+{
+    String found;
+    for (uint8_t a = 1; a < 127; a++) {
+        Wire1.beginTransmission(a);
+        if (Wire1.endTransmission() == 0) found += String(" 0x") + String(a, HEX);
+    }
+    for (uint8_t a : {static_cast<uint8_t>(0x5D), static_cast<uint8_t>(0x14)}) {
+        Wire1.beginTransmission(a);
+        if (Wire1.endTransmission() == 0) { GT911_ADDRESS = a; break; }
+    }
+    Serial.printf("[touch] I2C devices:%s -> GT911 at 0x%02x\n", found.length() ? found.c_str() : " none", GT911_ADDRESS);
 }
 
 /**
@@ -157,8 +179,15 @@ bool touch_touched()
     if(now - last_sample < 30) return touch_is_pressed;
     last_sample = now;
 
+    static uint32_t backoff_until = 0;
+    if((int32_t)(now - backoff_until) < 0) return false;
+
     uint8_t status = 0;
-    if(!gt911_read(GT911_POINT_INFO, &status, 1)) return touch_is_pressed;
+    if(!gt911_read(GT911_POINT_INFO, &status, 1)) {
+        backoff_until = now + 1000;   // controller not answering: try again in a second
+        touch_is_pressed = false;
+        return false;
+    }
     if((status & 0x80) == 0) return touch_is_pressed;
 
     const uint8_t point_count = status & 0x0F;

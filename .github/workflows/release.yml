@@ -48,6 +48,8 @@ jobs:
             IFS=: read NAME ENV MANIFEST <<< "$spec"
             cp ".pio/build/$ENV/firmware.bin" "dist/$NAME.bin"
             cp ".pio/build/$ENV/firmware.factory.bin" "dist/$NAME-full-usb.bin"
+            # Not used by the boards: keeps crash addresses from the serial log decodable.
+            cp ".pio/build/$ENV/firmware.elf" "dist/$NAME.elf"
             SHA=$(sha256sum "dist/$NAME.bin" | cut -d' ' -f1)
             printf '{\n  "version": "%s",\n  "bin": "%s/%s.bin",\n  "sha256": "%s"\n}\n' \
               "$VERSION" "$BASE" "$NAME" "$SHA" > "dist/$MANIFEST.json"

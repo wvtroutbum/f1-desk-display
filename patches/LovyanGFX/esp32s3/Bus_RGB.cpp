@@ -53,7 +53,10 @@ namespace lgfx
     panel_config.data_width = 16;
     panel_config.bits_per_pixel = 16;
     panel_config.num_fbs = 2;
-    panel_config.bounce_buffer_size_px = _cfg.panel->width() * 10;
+    // Bounce buffers (internal RAM, refilled from PSRAM by an interrupt): without them the panel
+    // drifts sideways under load. 20 lines each gives the refill more slack (40 left too little internal RAM for HTTPS); when it ran late
+    // with 10 lines, rows from 20 lines up showed through as dashes under text.
+    panel_config.bounce_buffer_size_px = _cfg.panel->width() * 20;
     panel_config.dma_burst_size = 64;
     panel_config.hsync_gpio_num = _cfg.pin_hsync;
     panel_config.vsync_gpio_num = _cfg.pin_vsync;

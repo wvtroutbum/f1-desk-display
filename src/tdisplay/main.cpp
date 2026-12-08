@@ -12,6 +12,7 @@
 #include "settings.h"
 #include "teams.h"
 #include "f1data.h"
+#include "bootinfo.h"
 
 #if __has_include("test_config.h")
 #include "test_config.h"
@@ -275,7 +276,17 @@ static void drawFooter() {
     fb.setTextColor(0x8410);
     String msg;
     { Lock l; msg = ascii(app.otaMessage); }
+    // Right end: why the board last restarted (amber if it was a crash or power trouble).
+    const uint8_t rr = bootLast().reason;
+    const String rst = String("rst:") + bootReasonShort(rr);
+    fb.setTextDatum(textdatum_t::bottom_right);
+    fb.setTextColor(bootUnexpected(rr) ? c565(0xFFB020) : 0x8410);
+    fb.drawString(rst, W - 2, H - 2);
+    fb.setTextDatum(textdatum_t::bottom_left);
+    fb.setTextColor(0x8410);
+    fb.setClipRect(50, H - 12, W - 56 - fb.textWidth(rst), 12);
     fb.drawString(String("v" FW_VERSION) + (settings.replayMode ? "  TEST" : "") + "  " + msg, 50, H - 2);
+    fb.clearClipRect();
 }
 
 static void drawUpdating(int pct) {
@@ -344,6 +355,7 @@ void setup() {
     settings.useMph = true;
     settings.autoUpdate = true;
     applyTimeZone();
+    bootInfoInit();
 
     lcd.init();
     lcd.setRotation(0);
@@ -368,6 +380,7 @@ void setup() {
 }
 
 void loop() {
+    bootInfoTick();
     // Buttons
     static uint32_t rightDown = 0;
     static bool leftWas = true, rightWas = true, longFired = false;

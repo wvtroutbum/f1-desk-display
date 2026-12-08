@@ -11,6 +11,7 @@
 #include "settings.h"
 #include "f1data.h"
 #include "ui.h"
+#include "bootinfo.h"
 
 LGFX lcd;
 #include "touch.h"   // Elecrow's GT911 + PCA9557 helper (uses lcd and Wire1)
@@ -19,8 +20,11 @@ AppState app;
 
 static uint32_t tickGet() { return millis(); }
 
+// DIRECT mode: LVGL redraws only the changed areas straight into the back buffer (and copies
+// them into the other buffer after a swap), so a small change no longer rewrites all 768 KB of
+// PSRAM. Swap buffers once per refresh, on the last area.
 static void flushCb(lv_display_t *disp, const lv_area_t *, uint8_t *px) {
-    lcd.bus.presentFrameBuffer(px);
+    if (lv_display_flush_is_last(disp)) lcd.bus.presentFrameBuffer(px);
     lv_display_flush_ready(disp);
 }
 
@@ -38,16 +42,25 @@ static bool haveSavedWifi() {
     return esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0];
 }
 
+static void logMemory() {
+    Serial.printf("[mem] internal free %u (largest %u, lowest %u), PSRAM free %u\n",
+                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 void setup() {
     Serial.begin(115200);
     app.lock = xSemaphoreCreateMutex();
     app.otaPercent = -1;
     settingsLoad();
     applyTimeZone();
+    bootInfoInit();
 
-    // Display + touch bring-up, same order as Elecrow's example.
+    // Display + touch bring-up, same order as Elecrow's V3.0 example: expander/touch reset
+    // first, then the RGB panel.
     Wire1.begin(I2C_SDA, I2C_SCL);
     Wire1.setClock(400000);
+    touch_init();
     if (!lcd.begin()) Serial.println("lcd.begin() failed");
     delay(200);
     Wire1.end();
@@ -57,13 +70,13 @@ void setup() {
 
     lv_init();
     lv_tick_set_cb(tickGet);
-    touch_init();
+    touch_probe();
 
     lv_display_t *disp = lv_display_create(SCREEN_W, SCREEN_H);
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
     lv_display_set_flush_cb(disp, flushCb);
     lv_display_set_buffers(disp, lcd.bus.getFrameBuffer(0), lcd.bus.getFrameBuffer(1),
-                           SCREEN_W * SCREEN_H * 2, LV_DISPLAY_RENDER_MODE_FULL);
+                           SCREEN_W * SCREEN_H * 2, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_indev_t *tp = lv_indev_create();
     lv_indev_set_type(tp, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(tp, touchCb);
@@ -79,6 +92,7 @@ void setup() {
 
     startTimeSync();
     netTaskStart();
+    logMemory();
 }
 
 void loop() {
@@ -97,6 +111,9 @@ void loop() {
         }
     }
 
+    bootInfoTick();
+    static uint32_t memLogAt = 0;
+    if (millis() - memLogAt > 300000) { memLogAt = millis(); logMemory(); }
     uiTick();
     lv_timer_handler();
     delay(5);

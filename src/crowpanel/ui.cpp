@@ -6,6 +6,7 @@
 #include "teams.h"
 #include "ota.h"
 #include "board.h"
+#include "bootinfo.h"
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <functional>
@@ -177,7 +178,7 @@ static void buildStatus(const TeamTheme &t) {
         int y = 54 + i * 96;
         S.newsLine[i] = box(s, 444, y, 332, 1, t.line);
         S.newsTitle[i] = text(s, &tw_600_16, 0xFFFFFF, 444, y + 10, "", 332);
-        lv_label_set_long_mode(S.newsTitle[i], LV_LABEL_LONG_WRAP);
+        lv_label_set_long_mode(S.newsTitle[i], LV_LABEL_LONG_DOT);   // 2 lines max, then "…"
         lv_obj_set_height(S.newsTitle[i], 44);
         S.newsMeta[i] = text(s, &tw_700_13, t.muted, 444, y + 60, "", 332);
     }
@@ -549,6 +550,7 @@ static void scanPoll(lv_timer_t *) {
     if (n == WIFI_SCAN_RUNNING) return;
     lv_timer_delete(W.scanTimer);
     W.scanTimer = nullptr;
+    Serial.printf("[wifi] scan result %d (mode %d, status %d)\n", n, WiFi.getMode(), WiFi.status());
     lv_obj_clean(W.list);
     if (n <= 0) {
         lv_label_set_text(W.status, "No networks found. Tap the refresh button to look again.");
@@ -595,12 +597,19 @@ static void wifiStartScan() {
     lv_obj_clean(W.list);
     lv_label_set_text(W.status, "Scanning…");
     WiFi.scanDelete();
-    WiFi.scanNetworks(true);
+    // A scan can't run while the station keeps retrying a saved network it can't reach
+    // (e.g. one left by Elecrow's factory demo), so pause that; wifiBack() resumes it.
+    if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false, false);
+    int16_t r = WiFi.scanNetworks(true);
+    Serial.printf("[wifi] scan start %d\n", r);
     if (!W.scanTimer) W.scanTimer = lv_timer_create(scanPoll, 300, nullptr);
 }
 
 static void wifiRescan(lv_event_t *) { wifiStartScan(); }
-static void wifiBack(lv_event_t *) { uiShowStatus(); }
+static void wifiBack(lv_event_t *) {
+    if (WiFi.status() != WL_CONNECTED && savedSsid().length()) WiFi.begin();   // keep trying the saved network
+    uiShowStatus();
+}
 
 static void buildWifi() {
     lv_obj_t *s = newScreen(0x111111);
@@ -813,6 +822,10 @@ static void openSettings() {
     r = settingsRow("Software update");
     otaLbl = text(r, &tw_700_13, 0xA8A8A8, 0, 30, otaText.c_str(), 400);
     rightButton(r, "Check now", onCheckUpdate);
+
+    // Why the display last restarted: crash, freeze, power dip or plain power-on.
+    r = settingsRow("Last restart");
+    text(r, &tw_700_13, bootUnexpected(bootLast().reason) ? 0xFFB020 : 0xA8A8A8, 0, 30, bootSummary().c_str(), 736);
 
     lv_obj_t *old = scrSettings;
     scrSettings = s;

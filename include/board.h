@@ -28,7 +28,7 @@ public:
         b.pin_vsync = GPIO_NUM_40;
         b.pin_hsync = GPIO_NUM_39;
         b.pin_pclk = GPIO_NUM_0;
-        b.freq_write = 24000000;
+        b.freq_write = 13000000;   // ~27 Hz refresh. Elecrow uses 15-24 MHz, but with Wi-Fi + LVGL sharing PSRAM, 15 still flickered while scrolling
         b.hsync_polarity = 0; b.hsync_front_porch = 40; b.hsync_pulse_width = 48; b.hsync_back_porch = 40;
         b.vsync_polarity = 0; b.vsync_front_porch = 1;  b.vsync_pulse_width = 31; b.vsync_back_porch = 13;
         b.pclk_active_neg = 1; b.de_idle_high = 0; b.pclk_idle_high = 0;
