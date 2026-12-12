@@ -8,6 +8,13 @@
 #ifndef OTA_MANIFEST
 #define OTA_MANIFEST "manifest.json"
 #endif
+// The 9" build for early P4 chips (crowpanel9-v1) is different firmware from the v3 one, so it
+// follows its own manifest.
+#include <sdkconfig.h>
+#if BOARD_P4 && defined(CONFIG_ESP32P4_SELECTS_REV_LESS_V3)
+#undef OTA_MANIFEST
+#define OTA_MANIFEST "manifest-9in-v1.json"
+#endif
 
 const char *otaRepo() { return GITHUB_REPO; }
 

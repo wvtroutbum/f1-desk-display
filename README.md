@@ -54,7 +54,8 @@ git push origin v1.0.1
 ```
 
 GitHub Actions (`.github/workflows/release.yml`) builds the firmware and publishes a release
-with firmware and a manifest for each board type (`manifest.json` for the CrowPanel,
+with firmware and a manifest for each board type (`manifest.json` for the 7" CrowPanel,
+`manifest-9in.json` / `manifest-9in-v1.json` for the 9" with a v3 / early v1.x P4 chip,
 `manifest-tdisplay.json` for the test board), so a board only ever installs firmware built for it. The repo must be **public**
 so the boards can download releases without a password. The repo name is baked into each build
 automatically by CI; for local builds set `custom_github_repo` in `platformio.ini`.
