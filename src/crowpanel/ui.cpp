@@ -81,6 +81,14 @@ static lv_obj_t *text(lv_obj_t *parent, const lv_font_t *font, uint32_t color, i
 
 static void spaced(lv_obj_t *l, int px = 2) { lv_obj_set_style_text_letter_space(l, px, 0); }
 
+// Keep a fixed-width label on one line, ending in "…" when the text is too long (LVGL otherwise
+// wraps it and the label grows downward).
+static lv_obj_t *oneLine(lv_obj_t *l) {
+    lv_obj_set_height(l, lv_font_get_line_height(lv_obj_get_style_text_font(l, 0)));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    return l;
+}
+
 static lv_obj_t *newScreen(uint32_t bg) {
     lv_obj_t *s = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(s, lv_color_hex(bg), 0);
@@ -664,7 +672,7 @@ static void buildLive(const TeamTheme &t) {
     L.chipLbl = text(L.chip, &F_SMALL, 0xFFFFFF, 0, 0, "LIVE");
     spaced(L.chipLbl, 1);
     lv_obj_center(L.chipLbl);
-    L.session = text(hdr, &F_LARGE, 0xFFFFFF, 130, 8, "", 480);
+    L.session = oneLine(text(hdr, &F_LARGE, 0xFFFFFF, 130, 8, "", 480));
     L.lap = text(hdr, &F_LARGE, 0xFFFFFF, 620, 8, "", 160);
     lv_obj_set_style_text_align(L.lap, LV_TEXT_ALIGN_RIGHT, 0);
 
@@ -1098,7 +1106,7 @@ static void openMap(lv_event_t *) {
     M.chipLbl = text(chip, &F_SMALL, 0xFFFFFF, 0, 0, "LIVE");
     spaced(M.chipLbl, 1);
     lv_obj_center(M.chipLbl);
-    M.session = text(hdr, &F_LARGE, 0xFFFFFF, 182, 8, "", 330);
+    M.session = oneLine(text(hdr, &F_LARGE, 0xFFFFFF, 182, 8, "", 330));
     button(hdr, 520, 4, 104, 36, "SECTORS", 0x2A2A2A, 0xFFFFFF, openSectors, nullptr, &F_SMALL);
     M.lap = text(hdr, &F_LARGE, 0xFFFFFF, 640, 8, "", 140);
     lv_obj_set_style_text_align(M.lap, LV_TEXT_ALIGN_RIGHT, 0);
@@ -1310,18 +1318,23 @@ static void openSectors(lv_event_t *) {
     Q.chipLbl = text(chip, &F_SMALL, 0xFFFFFF, 0, 0, "LIVE");
     spaced(Q.chipLbl, 1);
     lv_obj_center(Q.chipLbl);
-    Q.session = text(hdr, &F_LARGE, 0xFFFFFF, 182, 8, "", 250);
-    // Legend: what the colours mean
-    const struct { uint32_t c; const char *l; } key[] = {{0xB04DFF, "FASTEST"}, {0x2BD46A, "PERSONAL BEST"}};
-    int kx = 440;
+    Q.session = oneLine(text(hdr, &F_LARGE, 0xFFFFFF, 182, 8, "", 200));
+    // Legend: what the colours mean, laid out from the right by measured text width so it never
+    // runs into the MAP button whatever the font size.
+    button(hdr, 638, 4, 64, 36, "MAP", 0x2A2A2A, 0xFFFFFF, openMap, nullptr, &F_SMALL);
+    const struct { uint32_t c; const char *l; } key[] = {{0x2BD46A, "PERSONAL BEST"}, {0xB04DFF, "FASTEST"}};
+    int right = SX(626);
     for (auto &k : key) {
-        box(hdr, kx, 17, 10, 10, k.c, 2);
-        lv_obj_t *kl = text(hdr, &F_SMALL, 0xA8A8A8, kx + 14, 14, k.l);
+        lv_obj_t *kl = text(hdr, &F_SMALL, 0xA8A8A8, 0, 14, k.l);
         spaced(kl, 1);
-        kx += 96 + (int)strlen(k.l) * 3;
+        lv_obj_update_layout(kl);
+        int w = lv_obj_get_width(kl);
+        lv_obj_set_x(kl, right - w);
+        lv_obj_t *sw = box(hdr, 0, 17, 10, 10, k.c, 2);
+        lv_obj_set_x(sw, right - w - SX(16));
+        right -= w + SX(34);
     }
-    button(hdr, 642, 4, 64, 36, "MAP", 0x2A2A2A, 0xFFFFFF, openMap, nullptr, &F_SMALL);
-    Q.lap = text(hdr, &F_LARGE, 0xFFFFFF, 712, 8, "", 80);
+    Q.lap = text(hdr, &F_LARGE, 0xFFFFFF, 708, 8, "", 84);
     lv_obj_set_style_text_align(Q.lap, LV_TEXT_ALIGN_RIGHT, 0);
 
     lv_obj_t *old = scrSectors;
