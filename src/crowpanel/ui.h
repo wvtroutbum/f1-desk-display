@@ -10,3 +10,4 @@ void uiApplyBrightness();
 // Live-timing lookups provided by f1data.cpp
 const char *liveAcronym(int number);
 const char *liveTeamColour(int number);
+bool liveIsMine(int number);          // is this our driver's car in the session being shown?

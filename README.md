@@ -15,6 +15,7 @@ touch, V3.0 board), with a 9" version for the **CrowPanel Advance 9.0" ESP32-P4*
 | Status | Car number, name, team; last race result; championship position and points; Headlines about your driver and team (scroll, tap one for the story and a QR code); next race | Default |
 | Race details | Track facts, the weekend schedule in your time zone, your driver's history at the track | Tap Next Race |
 | Live | Position, gap, tyre and stops, speed and gear, throttle/brake, top-3 timing, race-control messages | Opens on its own when a race starts; tap the status screen while one is running |
+| Track map | Every car moving around the circuit, with the running order | Live screen → Track map |
 | Settings | Driver, name on screen, time zone, mph/km/h, brightness, Wi-Fi, test mode, live-timing account, updates | Hold the screen about half a second |
 | Wi-Fi setup | Nearby 2.4 GHz networks + on-screen keyboard | First boot, lost network, or Settings → Wi-Fi |
 

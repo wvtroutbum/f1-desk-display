@@ -113,6 +113,23 @@ struct LiveData {
     char  raceControl[160];
 };
 
+// Track map: the circuit outline plus where every car was, twice a second, over a 64 s window.
+// Lives in PSRAM (~55 KB), allocated the first time the map is opened; read under the lock.
+// Coordinates are OpenF1's (1/10 m, y up). Cars are indexed by car number.
+constexpr int MAP_OUTLINE = 700;
+constexpr int MAP_SLOTS = 128;
+constexpr int MAP_STEP_MS = 500;
+constexpr int16_t MAP_NONE = INT16_MIN;
+struct TrackMap {
+    int      sessionKey;            // session the outline belongs to
+    int      outlineCount;          // 0 = not loaded yet
+    int16_t  ox[MAP_OUTLINE], oy[MAP_OUTLINE];
+    int64_t  clockOffset;           // time to show (ms since 1970) = millis() + clockOffset
+    uint32_t step[MAP_SLOTS];       // which half-second (ms since 1970 / MAP_STEP_MS) a slot holds
+    int16_t  x[100][MAP_SLOTS], y[100][MAP_SLOTS];   // MAP_NONE = no sample
+    uint8_t  pos[100];              // race position, 0 = unknown
+};
+
 struct AppState {
     SemaphoreHandle_t lock;
     DriverEntry drivers[MAX_DRIVERS];
@@ -130,6 +147,10 @@ struct AppState {
 
     RaceInfo race;
     uint32_t raceVersion;
+
+    TrackMap *map;               // nullptr until the map is first opened
+    uint32_t mapVersion;         // bumped when the outline changes
+    volatile bool mapWanted;     // the map screen is open: fetch car locations
 
     // Update progress, written by the OTA code, read by the UI.
     volatile int otaPercent;     // -1 idle, 0..100 while flashing

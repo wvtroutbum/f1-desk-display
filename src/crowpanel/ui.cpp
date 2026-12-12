@@ -138,11 +138,13 @@ static String upper(const char *s) {
 
 // ---------------------------------------------------------------- screens (forward)
 
-static lv_obj_t *scrStatus, *scrLive, *scrWifi, *scrText, *scrSettings, *scrUpdate;
+static lv_obj_t *scrStatus, *scrLive, *scrWifi, *scrText, *scrSettings, *scrUpdate, *scrMap;
 static void openSettings();
 static void openRace();
 static void openLive();
 static void openStory(int index);
+static void openMap(lv_event_t *e);
+static void updateMapHeader();
 
 // ---------------------------------------------------------------- status screen
 
@@ -709,10 +711,8 @@ static void buildLive(const TeamTheme &t) {
     L.rc = text(rcb, &F_BODY, 0xFFFFFF, 14, 32, "", 308);
     lv_label_set_long_mode(L.rc, LV_LABEL_LONG_WRAP);
     lv_obj_set_height(L.rc, SY(80));
-    lv_obj_t *hb = box(s, 442, 392, 336, 68, t.card, 10);
-    lv_obj_t *hl = text(hb, &F_SMALL, t.muted, 14, 10, "TAP");
-    spaced(hl);
-    text(hb, &F_BODY, 0xFFFFFF, 14, 32, "Back to driver status · hold for Settings", 308);
+    button(s, 442, 392, 206, 68, "TRACK MAP", 0xFFFFFF, 0x111111, openMap);
+    button(s, 658, 392, 120, 68, "STATUS", t.card, 0xFFFFFF, [](lv_event_t *) { uiShowStatus(); });
 
     lv_obj_t *old = scrLive;
     scrLive = s;
@@ -733,9 +733,10 @@ static void updateLive() {
         if (pd) { d = *pd; haveDriver = true; }
     }
     if (!lv.active) {
-        if (lv_screen_active() == scrLive) uiShowStatus();
+        if (lv_screen_active() == scrLive || (scrMap && lv_screen_active() == scrMap)) uiShowStatus();
         return;
     }
+    updateMapHeader();
     lv_label_set_text(L.chipLbl, lv.replay ? "REPLAY" : "LIVE");
     lv_label_set_text(L.session, upper(lv.sessionName).c_str());
     if (lv.lap) lv_label_set_text_fmt(L.lap, "LAP %d", lv.lap);
@@ -789,6 +790,307 @@ static void updateLive() {
 static void openLive() {
     updateLive();
     loadScreen(scrLive);
+}
+
+// ---------------------------------------------------------------- track map
+
+// One object draws everything itself (track, cars, running order): 22 cars as separate LVGL
+// objects would cost internal RAM the 7" can't spare. Only the spots that changed are redrawn.
+static struct {
+    lv_obj_t *canvas, *chipLbl, *session, *lap, *note;
+    int16_t *px, *py;               // outline in screen pixels (PSRAM)
+    int n;
+    uint32_t version;               // app.mapVersion the outline was fitted for
+    float scale, cosA, sinA, offX, offY;
+    struct Car { int16_t x, y; bool shown; uint32_t color; } car[100];
+    uint8_t order[30];              // order[position] = car number
+    int mine, leader;
+    TeamTheme theme;
+} M;
+
+static const int MAP_W = 632, MAP_TOP = 47, MAP_H = 433;   // map area; the running order is to its right
+
+static void mapToScreen(float x, float y, int &sx, int &sy) {
+    sx = (int)lroundf((x * M.cosA - y * M.sinA) * M.scale + M.offX);
+    sy = (int)lroundf(-(x * M.sinA + y * M.cosA) * M.scale + M.offY);   // OpenF1's y points up
+}
+
+// Turn the circuit to whichever angle fills the space best, then convert it to pixels once.
+static void fitOutline() {
+    static int16_t *raw = (int16_t *)heap_caps_malloc(MAP_OUTLINE * 4 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!raw) return;
+    int16_t *ox = raw, *oy = raw + MAP_OUTLINE;
+    M.px = raw + 2 * MAP_OUTLINE;
+    M.py = raw + 3 * MAP_OUTLINE;
+    int count;
+    {
+        Lock l;
+        M.version = app.mapVersion;
+        count = app.map ? app.map->outlineCount : 0;
+        if (count) {
+            memcpy(ox, app.map->ox, count * sizeof(int16_t));
+            memcpy(oy, app.map->oy, count * sizeof(int16_t));
+        }
+    }
+    M.n = 0;
+    if (!count) return;
+    const float w = SX(MAP_W - 90), h = SY(MAP_H - 64);
+    M.scale = 0;
+    for (int deg = 0; deg < 180; deg += 5) {
+        float c = cosf(deg * DEG_TO_RAD), s = sinf(deg * DEG_TO_RAD);
+        float x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+        for (int i = 0; i < count; i++) {
+            float x = ox[i] * c - oy[i] * s, y = ox[i] * s + oy[i] * c;
+            x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y);
+        }
+        float k = min(w / max(1.0f, x1 - x0), h / max(1.0f, y1 - y0));
+        if (k <= M.scale) continue;
+        M.scale = k; M.cosA = c; M.sinA = s;
+        M.offX = SX(MAP_W) / 2 - (x0 + x1) / 2 * k;
+        M.offY = SY(MAP_TOP) + SY(MAP_H) / 2 + (y0 + y1) / 2 * k;
+    }
+    for (int i = 0; i < count; i++) {
+        int sx, sy;
+        mapToScreen(ox[i], oy[i], sx, sy);
+        if (M.n && abs(sx - M.px[M.n - 1]) + abs(sy - M.py[M.n - 1]) < 3) continue;
+        M.px[M.n] = sx; M.py[M.n] = sy; M.n++;
+    }
+}
+
+// Everything a car's dot (and its name, if it has one) can cover.
+static lv_area_t carArea(int x, int y, bool named) {
+    int r = SY(11);
+    lv_area_t a = {x - r, y - r, x + r, y + r};
+    if (named) { a.x2 = x + SX(56); a.y1 = y - SY(13); a.y2 = y + SY(13); }
+    return a;
+}
+
+static void drawMap(lv_event_t *e) {
+    lv_layer_t *layer = lv_event_get_layer(e);
+    const lv_area_t clip = layer->_clip_area;
+    auto visible = [&](int x1, int y1, int x2, int y2) {
+        return x2 >= clip.x1 && x1 <= clip.x2 && y2 >= clip.y1 && y1 <= clip.y2;
+    };
+
+    if (M.n) {
+        lv_draw_line_dsc_t ln;
+        lv_draw_line_dsc_init(&ln);
+        ln.color = lv_color_hex(0x5A5A5A);
+        ln.width = SY(8);
+        ln.round_start = ln.round_end = 1;
+        int pad = SY(8);
+        for (int i = 0; i < M.n; i++) {
+            int j = (i + 1) % M.n;
+            if (!visible(min(M.px[i], M.px[j]) - pad, min(M.py[i], M.py[j]) - pad,
+                         max(M.px[i], M.px[j]) + pad, max(M.py[i], M.py[j]) + pad)) continue;
+            ln.p1.x = M.px[i]; ln.p1.y = M.py[i];
+            ln.p2.x = M.px[j]; ln.p2.y = M.py[j];
+            lv_draw_line(layer, &ln);
+        }
+        // Start/finish: a white bar across the track where the lap began
+        int k = min(3, M.n - 1);
+        float dx = M.px[k] - M.px[0], dy = M.py[k] - M.py[0], len = max(1.0f, sqrtf(dx * dx + dy * dy));
+        float ax = -dy / len * SY(9), ay = dx / len * SY(9);
+        ln.color = lv_color_hex(0xFFFFFF);
+        ln.width = SY(3);
+        ln.round_start = ln.round_end = 0;
+        ln.p1.x = M.px[0] + (int)ax; ln.p1.y = M.py[0] + (int)ay;
+        ln.p2.x = M.px[0] - (int)ax; ln.p2.y = M.py[0] - (int)ay;
+        lv_draw_line(layer, &ln);
+    }
+
+    lv_draw_label_dsc_t lb;
+    lv_draw_label_dsc_init(&lb);
+    lb.font = &F_SMALL;
+    const int fh = lv_font_get_line_height(&F_SMALL);
+
+    auto drawCar = [&](int n) {
+        const auto &c = M.car[n];
+        bool mine = n == M.mine, named = mine || n == M.leader;
+        lv_area_t a = carArea(c.x, c.y, named);
+        if (!c.shown || !visible(a.x1, a.y1, a.x2, a.y2)) return;
+        int r = mine ? SY(9) : SY(6);
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        d.bg_color = lv_color_hex(c.color);
+        d.radius = LV_RADIUS_CIRCLE;
+        d.border_color = lv_color_hex(mine ? 0xFFFFFF : 0x111111);
+        d.border_width = mine ? SY(3) : 1;
+        lv_area_t dot = {c.x - r, c.y - r, c.x + r, c.y + r};
+        lv_draw_rect(layer, &d, &dot);
+        if (named) {
+            lb.color = lv_color_hex(mine ? M.theme.highlight : 0xFFFFFF);
+            lb.text = liveAcronym(n);
+            lb.text_local = 0;
+            lv_area_t ta = {c.x + SX(13), c.y - fh / 2, c.x + SX(55), c.y - fh / 2 + fh};
+            lv_draw_label(layer, &lb, &ta);
+        }
+    };
+    for (int n = 1; n < 100; n++) if (n != M.mine && n != M.leader) drawCar(n);
+    if (M.leader != M.mine) drawCar(M.leader);
+    drawCar(M.mine);   // ours on top
+
+    // Running order
+    if (clip.x2 < SX(MAP_W)) return;
+    for (int p = 1; p <= 22; p++) {
+        int n = M.order[p];
+        int y = SY(MAP_TOP + 4) + (p - 1) * SY(427) / 22;
+        int rowH = SY(427) / 22;
+        if (!n || !visible(SX(MAP_W), y, SCREEN_W, y + rowH)) continue;
+        bool mine = n == M.mine;
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        if (mine) {
+            d.bg_color = lv_color_hex(M.theme.highlight);
+            d.radius = 4;
+            lv_area_t ra = {SX(MAP_W + 8), y, SX(792), y + rowH - 1};
+            lv_draw_rect(layer, &d, &ra);
+        }
+        d.radius = 0;
+        d.bg_color = lv_color_hex(M.car[n].color);
+        lv_area_t sa = {SX(MAP_W + 48), y + 3, SX(MAP_W + 52), y + rowH - 4};
+        lv_draw_rect(layer, &d, &sa);
+        char num[4];
+        snprintf(num, sizeof(num), "%d", p);
+        lb.color = lv_color_hex(mine ? 0x111111 : 0xFFFFFF);
+        lb.text = num;
+        lb.text_local = 1;
+        int ty = y + (rowH - fh) / 2;
+        lv_area_t na = {SX(MAP_W + 18), ty, SX(MAP_W + 44), ty + fh};
+        lv_draw_label(layer, &lb, &na);
+        lb.text = liveAcronym(n);
+        lb.text_local = 0;
+        lv_area_t ca = {SX(MAP_W + 62), ty, SX(790), ty + fh};
+        lv_draw_label(layer, &lb, &ca);
+    }
+}
+
+static void updateMapHeader() {
+    if (!scrMap) return;
+    char name[48];
+    int lap;
+    bool replay;
+    {
+        Lock l;
+        strlcpy(name, app.live.sessionName, sizeof(name));
+        lap = app.live.lap;
+        replay = app.live.replay;
+    }
+    lv_label_set_text(M.chipLbl, replay ? "REPLAY" : "LIVE");
+    lv_label_set_text(M.session, upper(name).c_str());
+    if (lap) lv_label_set_text_fmt(M.lap, "LAP %d", lap);
+}
+
+// Ten times a second while the map is open: move the cars.
+static void mapFrame() {
+    uint32_t v;
+    { Lock l; v = app.mapVersion; }
+    if (v != M.version) {
+        fitOutline();
+        lv_obj_invalidate(M.canvas);
+    }
+    if (!M.n) return;
+
+    static struct { float x, y; bool ok; } now[100];
+    uint8_t order[30] = {0};
+    {
+        Lock l;
+        const TrackMap &m = *app.map;
+        int64_t ms = (int64_t)millis() + m.clockOffset;
+        uint32_t step = ms / MAP_STEP_MS;
+        float f = (ms % MAP_STEP_MS) / (float)MAP_STEP_MS;
+        int a = step % MAP_SLOTS, b = (step + 1) % MAP_SLOTS;
+        bool haveA = m.step[a] == step, haveB = m.step[b] == step + 1;
+        for (int n = 1; n < 100; n++) {
+            now[n].ok = haveA && m.x[n][a] != MAP_NONE;
+            if (now[n].ok) {
+                now[n].x = m.x[n][a]; now[n].y = m.y[n][a];
+                if (haveB && m.x[n][b] != MAP_NONE) {
+                    now[n].x += (m.x[n][b] - now[n].x) * f;
+                    now[n].y += (m.y[n][b] - now[n].y) * f;
+                }
+            }
+            if (m.pos[n] > 0 && m.pos[n] < 30) order[m.pos[n]] = n;
+        }
+    }
+
+    int leader = order[1], mine = 0;
+    for (int n = 1; n < 100; n++) if (liveIsMine(n)) mine = n;
+    if (memcmp(order, M.order, sizeof(order)) || leader != M.leader || mine != M.mine) {
+        memcpy(M.order, order, sizeof(order));
+        M.leader = leader;
+        M.mine = mine;
+        lv_obj_invalidate(M.canvas);
+    }
+    bool any = false;
+    for (int n = 1; n < 100; n++) {
+        auto &c = M.car[n];
+        any |= c.shown;
+        if (!now[n].ok) continue;   // no fresh sample: leave it where it was
+        int sx, sy;
+        mapToScreen(now[n].x, now[n].y, sx, sy);
+        if (c.shown && sx == c.x && sy == c.y) continue;
+        bool named = n == M.mine || n == M.leader;
+        lv_area_t area = carArea(sx, sy, named);
+        if (c.shown) {
+            lv_area_t old = carArea(c.x, c.y, named);
+            if (abs(sx - c.x) + abs(sy - c.y) < SX(60)) {   // one area covering both spots
+                area.x1 = min(area.x1, old.x1); area.y1 = min(area.y1, old.y1);
+                area.x2 = max(area.x2, old.x2); area.y2 = max(area.y2, old.y2);
+            } else lv_obj_invalidate_area(M.canvas, &old);
+        } else {
+            const char *tc = liveTeamColour(n);
+            c.color = tc && *tc ? strtoul(tc, nullptr, 16) : 0x888888;
+            lv_area_t column = {SX(MAP_W), 0, SCREEN_W - 1, SCREEN_H - 1};   // its colour stripe in the running order
+            lv_obj_invalidate_area(M.canvas, &column);
+        }
+        c.x = sx; c.y = sy; c.shown = true;
+        any = true;
+        lv_obj_invalidate_area(M.canvas, &area);
+    }
+    if (any != lv_obj_has_flag(M.note, LV_OBJ_FLAG_HIDDEN)) {
+        if (any) lv_obj_add_flag(M.note, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_remove_flag(M.note, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void onMapBack(lv_event_t *e) {
+    if (lv_event_get_code(e) == LV_EVENT_LONG_PRESSED) openSettings();
+    else openLive();
+}
+
+static void openMap(lv_event_t *) {
+    const TeamTheme &t = S.theme;
+    M = {};
+    M.theme = t;
+    lv_obj_t *s = newScreen(0x111111);
+    lv_obj_add_event_cb(s, onMapBack, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_add_event_cb(s, onMapBack, LV_EVENT_LONG_PRESSED, nullptr);
+    M.canvas = lv_obj_create(s);
+    lv_obj_remove_style_all(M.canvas);
+    lv_obj_set_size(M.canvas, SCREEN_W, SCREEN_H);
+    lv_obj_remove_flag(M.canvas, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(M.canvas, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(M.canvas, drawMap, LV_EVENT_DRAW_MAIN, nullptr);
+
+    lv_obj_t *hdr = box(s, 0, 0, 800, 44, 0x1C1C1C);
+    box(s, 0, 44, 800, 3, t.accent);
+    button(hdr, 8, 4, 52, 36, LV_SYMBOL_LEFT, 0x2A2A2A, 0xFFFFFF, onMapBack, nullptr, &F_ICON);
+    lv_obj_t *chip = box(hdr, 72, 10, 96, 24, LIVE_RED, 12);
+    M.chipLbl = text(chip, &F_SMALL, 0xFFFFFF, 0, 0, "LIVE");
+    spaced(M.chipLbl, 1);
+    lv_obj_center(M.chipLbl);
+    M.session = text(hdr, &F_LARGE, 0xFFFFFF, 182, 8, "", 430);
+    M.lap = text(hdr, &F_LARGE, 0xFFFFFF, 620, 8, "", 160);
+    lv_obj_set_style_text_align(M.lap, LV_TEXT_ALIGN_RIGHT, 0);
+    M.note = text(s, &F_BODY, 0xA8A8A8, 24, 64, "Loading the track and cars…");
+
+    fitOutline();
+    lv_obj_t *old = scrMap;
+    scrMap = s;
+    updateMapHeader();
+    lv_screen_load(s);
+    if (old) lv_obj_delete(old);
 }
 
 // ---------------------------------------------------------------- text entry (keyboard)
@@ -1261,6 +1563,9 @@ void uiTick() {
         otaPct = app.otaPercent;
     }
 
+    const bool mapOpen = otaPct < 0 && scrMap && lv_screen_active() == scrMap;
+    app.mapWanted = mapOpen;   // the network task only fetches car positions while they're on screen
+
     if (otaPct >= 0) {
         loadScreen(scrUpdate);
         lv_bar_set_value(updBar, otaPct, LV_ANIM_OFF);
@@ -1286,6 +1591,8 @@ void uiTick() {
         if (liveActive && !liveReplay && !wasLive && lv_screen_active() == scrStatus) openLive();
         wasLive = liveActive;
     }
+    static uint32_t lastMapFrame = 0;
+    if (mapOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); mapFrame(); }
     static uint32_t lastIndicator = 0;
     if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); }
     // Race details arrived or changed while the race screen is open: redraw it.

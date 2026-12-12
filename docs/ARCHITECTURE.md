@@ -48,6 +48,7 @@ and a redraw in `ui.cpp` when the version changes.
 | Jolpica (`api.jolpi.ca/ergast/f1`) | Drivers, standings, results, calendar, a driver's history at a track | `fetchDrivers`, `fetchStandings`, `fetchLastRace`, `fetchSchedule`, `fetchHistory` |
 | RSS (formula1.com, Autosport) | Headlines, filtered for your driver and team | `fetchNews` |
 | OpenF1 (`api.openf1.org`) | Live timing: positions, gaps, tyres, car data, race control | `checkSession`, `liveTick` |
+| OpenF1 car locations | The track map: circuit outline (one car's clean lap) and where every car is | `fetchOutline`, `mapTopUp` |
 | GitHub Releases | New firmware | `src/ota.cpp` |
 
 Every request is HTTPS and checks the server's certificate (`src/net.cpp`). JSON is parsed with
@@ -57,6 +58,11 @@ large, the chip's memory is not.
 **Replay ("test mode")** replays the last 15 minutes of the most recent race through the live
 screen, using OpenF1's free historical data. It is the easiest way to test the live screen when
 no race is on. Look for `g_replay` in `f1data.cpp`.
+
+**The track map** needs far more data than anything else (about 110 KB of JSON per 10 seconds), so
+it is fetched only while the map is open, compressed, and read as a stream. `mapTopUp()` keeps
+up to 40 seconds of positions buffered in a replay; a live race can't be fetched ahead, so its map
+runs 25 seconds behind. The UI works out where each car is ten times a second from that buffer.
 
 ## Files
 
