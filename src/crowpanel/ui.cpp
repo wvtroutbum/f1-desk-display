@@ -1411,9 +1411,20 @@ static struct {
 
 static String savedSsid() {
     wifi_config_t conf;
-    if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) return "";
-    return String((const char *)conf.sta.ssid);
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0]) return String((const char *)conf.sta.ssid);
+    String ssid, pass;
+    wifiRecall(ssid, pass);
+    return ssid;
 }
+
+// Join the remembered network: the Wi-Fi stack's own copy if it still has one, else ours.
+void wifiBeginSaved() {
+    wifi_config_t conf;
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0]) { WiFi.begin(); return; }
+    String ssid, pass;
+    if (wifiRecall(ssid, pass)) WiFi.begin(ssid.c_str(), pass.c_str());
+}
+static String joiningSsid, joiningPass;   // what wifiConnect is trying, saved once it works
 
 static void wifiStartScan();
 
@@ -1421,6 +1432,8 @@ static void connectPoll(lv_timer_t *) {
     if (WiFi.status() == WL_CONNECTED) {
         lv_timer_delete(W.connectTimer);
         W.connectTimer = nullptr;
+        wifiRemember(joiningSsid.c_str(), joiningPass.c_str());
+        joiningPass = "";
         { Lock l; app.refreshRequested = true; }
         uiShowStatus();
         return;
@@ -1436,6 +1449,8 @@ static void connectPoll(lv_timer_t *) {
 static void wifiConnect(const char *ssid, const char *pass) {
     lv_label_set_text_fmt(T.status, "Connecting to %s…", ssid);
     lv_obj_set_style_text_color(T.status, lv_color_hex(0xA8A8A8), 0);
+    joiningSsid = ssid;
+    joiningPass = pass;
     WiFi.persistent(true);
     WiFi.disconnect();
     WiFi.begin(ssid, pass);
@@ -1519,7 +1534,7 @@ static void wifiStartScan() {
 
 static void wifiRescan(lv_event_t *) { wifiStartScan(); }
 static void wifiBack(lv_event_t *) {
-    if (WiFi.status() != WL_CONNECTED && savedSsid().length()) WiFi.begin();   // keep trying the saved network
+    if (WiFi.status() != WL_CONNECTED && savedSsid().length()) wifiBeginSaved();   // keep trying the saved network
     uiShowStatus();
 }
 

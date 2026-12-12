@@ -1,6 +1,6 @@
 #pragma once
 // Everything the kids can change on the Settings screen, saved in flash (NVS) so it
-// survives power-offs and firmware updates. Wi-Fi credentials are saved by the Wi-Fi stack itself.
+// survives power-offs and firmware updates. Wi-Fi credentials: see wifiRemember below.
 
 #include <Arduino.h>
 
@@ -26,3 +26,8 @@ void settingsLoad();
 void settingsSave();
 void applyTimeZone();
 void startTimeSync();   // start NTP for the saved time zone (call once, from setup)
+
+// Our own copy of the Wi-Fi network last joined. The Wi-Fi stack normally remembers it, but on
+// the 9" the radio is a separate chip (ESP32-C6) that is reset at every start and forgets it.
+void wifiRemember(const char *ssid, const char *pass);
+bool wifiRecall(String &ssid, String &pass);
