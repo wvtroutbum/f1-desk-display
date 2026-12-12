@@ -24,18 +24,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: pio-${{ hashFiles('platformio.ini') }}
+          key: pio-release-${{ hashFiles('platformio.ini') }}
 
       - name: Install PlatformIO
         run: pip install platformio
 
-      - name: Build both boards
+      - name: Build all boards
         env:
           FW_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
         run: |
           # The test board's Wi-Fi comes from what it already saved, so CI uses the template.
           cp include/test_config.example.h include/test_config.h
-          pio run -e crowpanel7 -e tdisplay-test
+          pio run -e crowpanel7 -e tdisplay-test -e crowpanel9 -e crowpanel9-v1
 
       - name: Package release files
         if: github.ref_type == 'tag'
@@ -44,7 +44,8 @@ jobs:
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           mkdir dist
           # name in release | build env | manifest the board checks
-          for spec in "firmware:crowpanel7:manifest" "firmware-tdisplay:tdisplay-test:manifest-tdisplay"; do
+          for spec in "firmware:crowpanel7:manifest" "firmware-tdisplay:tdisplay-test:manifest-tdisplay" \
+                      "firmware-9in:crowpanel9:manifest-9in" "firmware-9in-v1:crowpanel9-v1:manifest-9in-v1"; do
             IFS=: read NAME ENV MANIFEST <<< "$spec"
             cp ".pio/build/$ENV/firmware.bin" "dist/$NAME.bin"
             cp ".pio/build/$ENV/firmware.factory.bin" "dist/$NAME-full-usb.bin"
