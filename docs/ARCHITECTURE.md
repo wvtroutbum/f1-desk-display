@@ -69,6 +69,13 @@ runs 25 seconds behind. The UI works out where each car is ten times a second fr
 times but not where each segment ends, so the UI spreads a sector's segments evenly over its time
 and lights each one when the shown time passes it.
 
+**Sharing OpenF1's limit.** Free OpenF1 allows 30 requests a minute per *internet connection*, so
+several displays in one home share it. Each display broadcasts a small UDP "hello" on the local
+network every 5 s (port 47311, never leaves the home network) saying whether it is using OpenF1
+right now. Every display divides 26 requests a minute by the number of busy displays it can hear
+(`peers.cpp`, `openf1Throttle`). A newly connected display listens for 7 s before its first request,
+and any "too many requests" answer pauses that display for 20 s.
+
 ## Files
 
 | File | What it does |
