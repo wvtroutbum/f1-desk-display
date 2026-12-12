@@ -120,6 +120,18 @@ constexpr int MAP_OUTLINE = 700;
 constexpr int MAP_SLOTS = 128;
 constexpr int MAP_STEP_MS = 500;
 constexpr int16_t MAP_NONE = INT16_MIN;
+// Mini-sectors: each lap is split into ~20-25 timing segments (5/9/10 at Abu Dhabi). OpenF1 gives
+// each segment a colour per car per lap; we keep each car's two latest laps.
+constexpr int MAX_SEGMENTS = 32;
+enum : uint8_t { SEG_NONE = 0, SEG_YELLOW, SEG_GREEN, SEG_PURPLE, SEG_PIT, SEG_OTHER };
+struct SectorLap {
+    int16_t lap;                    // 0 = empty
+    int64_t startMs;                // when the lap started (ms since 1970)
+    int32_t durMs[3];               // sector times, 0 = not known yet
+    uint8_t count[3];               // segments in each sector
+    uint8_t seg[MAX_SEGMENTS];      // SEG_* for each segment, in order
+};
+
 struct TrackMap {
     int      sessionKey;            // session the outline belongs to
     int      outlineCount;          // 0 = not loaded yet
@@ -128,6 +140,7 @@ struct TrackMap {
     uint32_t step[MAP_SLOTS];       // which half-second (ms since 1970 / MAP_STEP_MS) a slot holds
     int16_t  x[100][MAP_SLOTS], y[100][MAP_SLOTS];   // MAP_NONE = no sample
     uint8_t  pos[100];              // race position, 0 = unknown
+    SectorLap laps[100][2];         // mini-sectors: each car's two latest laps
 };
 
 struct AppState {
@@ -150,7 +163,9 @@ struct AppState {
 
     TrackMap *map;               // nullptr until the map is first opened
     uint32_t mapVersion;         // bumped when the outline changes
+    uint32_t sectorsVersion;     // bumped when new lap segments arrive
     volatile bool mapWanted;     // the map screen is open: fetch car locations
+    volatile bool sectorsWanted; // the mini-sector screen is open: fetch lap segments
 
     // Update progress, written by the OTA code, read by the UI.
     volatile int otaPercent;     // -1 idle, 0..100 while flashing
