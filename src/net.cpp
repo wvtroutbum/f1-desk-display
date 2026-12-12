@@ -1,5 +1,6 @@
 #include "net.h"
 #include <esp_heap_caps.h>
+#include <miniz.h>   // the decompressor built into the chip's ROM
 
 extern const uint8_t crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
@@ -112,6 +113,85 @@ int httpGetStream(const String &url, const std::function<bool(const char *, size
                 delay(5);
             }
         }
+    }
+    http.end();
+    return code;
+}
+
+// Receives a response body from HTTPClient, unzips it if it's gzip, and hands the text on.
+// The 32 KB window gzip needs lives in PSRAM and is kept for the next request.
+class GunzipSink : public Stream {
+public:
+    explicit GunzipSink(const std::function<bool(const char *, size_t)> &out) : out(out) {}
+    bool complete() const { return !failed && (plain || done); }
+
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t *data, size_t len) override {
+        size_t i = 0;
+        while (i < len && headLen < 10 && !plain) {   // gzip files start with a 10-byte header
+            head[headLen++] = data[i++];
+            if ((headLen == 1 && head[0] != 0x1f) || (headLen == 2 && head[1] != 0x8b)) {
+                plain = true;
+                out((const char *)head, headLen);
+            }
+            if (headLen == 10 && !plain && (head[3] || !begin())) failed = true;   // no optional fields expected
+        }
+        if (plain) { if (i < len) out((const char *)data + i, len - i); }
+        else if (!failed && !done && i < len) inflate(data + i, len - i);
+        return len;   // always take everything, so HTTPClient reads to the end
+    }
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+
+private:
+    const std::function<bool(const char *, size_t)> &out;
+    uint8_t head[10];
+    size_t headLen = 0, pos = 0;
+    bool plain = false, failed = false, done = false;
+    static tinfl_decompressor *state;
+    static uint8_t *window;
+
+    bool begin() {
+        if (!state) state = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM);
+        if (!window) window = (uint8_t *)heap_caps_malloc(TINFL_LZ_DICT_SIZE, MALLOC_CAP_SPIRAM);
+        if (!state || !window) return false;
+        tinfl_init(state);
+        return true;
+    }
+    void inflate(const uint8_t *in, size_t len) {
+        for (;;) {
+            size_t used = len, made = TINFL_LZ_DICT_SIZE - pos;
+            tinfl_status st = tinfl_decompress(state, in, &used, window, window + pos, &made, TINFL_FLAG_HAS_MORE_INPUT);
+            in += used;
+            len -= used;
+            if (made) out((const char *)window + pos, made);
+            pos = (pos + made) % TINFL_LZ_DICT_SIZE;
+            if (st == TINFL_STATUS_DONE) { done = true; return; }
+            if (st < 0) { failed = true; return; }
+            if (st == TINFL_STATUS_NEEDS_MORE_INPUT && !len) return;
+        }
+    }
+};
+tinfl_decompressor *GunzipSink::state = nullptr;
+uint8_t *GunzipSink::window = nullptr;
+
+int httpGetGzip(const String &url, const std::function<bool(const char *, size_t)> &onChunk, const char *bearerToken) {
+    SecureClient client;
+    client.setTimeout(15);
+    HTTPClient http;
+    http.setReuse(false);
+    http.setTimeout(15000);
+    http.setUserAgent(USER_AGENT);
+    http.setAcceptEncoding("gzip");   // servers only compress for HTTP/1.1, so no useHTTP10 here
+    if (!http.begin(client, url)) return -1;
+    if (bearerToken && *bearerToken) http.addHeader("Authorization", String("Bearer ") + bearerToken);
+    int code = http.GET();
+    if (code == HTTP_CODE_OK) {
+        GunzipSink sink(onChunk);
+        int got = http.writeToStream(&sink);
+        if (got < 0) code = got;
+        else if (!sink.complete()) code = -4;
     }
     http.end();
     return code;

@@ -45,6 +45,11 @@ int httpGetJson(const String &url, JsonDocument &doc, const JsonDocument *filter
 // GET and stream the body through `onChunk` (used for RSS). Return false from onChunk to stop early.
 int httpGetStream(const String &url, const std::function<bool(const char *, size_t)> &onChunk);
 
+// Same, but asks for a gzip-compressed response and unzips it on the way: about 12x less to
+// download for OpenF1's bulky JSON. Returns a negative number if the body didn't arrive whole.
+int httpGetGzip(const String &url, const std::function<bool(const char *, size_t)> &onChunk,
+                const char *bearerToken = nullptr);
+
 // POST a form (application/x-www-form-urlencoded) and parse a JSON reply.
 int httpPostFormJson(const String &url, const String &body, JsonDocument &doc);
 

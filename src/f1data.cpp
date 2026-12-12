@@ -809,6 +809,148 @@ static const char *fmtGap(JsonVariant v, char *buf, size_t n, const char *leader
     return buf;
 }
 
+// ---- track map
+
+static int64_t isoToMs(const char *iso) {
+    int64_t ms = (int64_t)parseIsoUtc(iso) * 1000;
+    const char *dot = iso ? strchr(iso, '.') : nullptr;
+    if (dot) {
+        int scale = 100;
+        for (const char *p = dot + 1; isdigit((unsigned char)*p) && scale; p++, scale /= 10) ms += (*p - '0') * scale;
+    }
+    return ms;
+}
+
+// Stream OpenF1 car locations through `fn`. Ten seconds of all cars is over 100 KB of JSON, so each
+// small record is picked apart as it arrives instead of building a document.
+static bool fetchLocations(const String &query, const std::function<void(int car, int x, int y, int64_t ms)> &fn) {
+    openf1Throttle();
+    char obj[256];
+    size_t len = 0;
+    bool inside = false;
+    auto field = [&](const char *key) -> const char * {
+        const char *p = strstr(obj, key);
+        if (!p) return nullptr;
+        p += strlen(key);
+        while (*p == ' ' || *p == '"') p++;
+        return p;
+    };
+    int code = httpGetGzip(String(OPENF1) + "/location?session_key=" + String(g_session.key) + query,
+        [&](const char *buf, size_t n) {
+            for (size_t i = 0; i < n; i++) {
+                char c = buf[i];
+                if (c == '{') { inside = true; len = 0; }
+                else if (c == '}' && inside) {
+                    inside = false;
+                    obj[len] = 0;
+                    const char *d = field("\"date\":"), *car = field("\"driver_number\":"), *x = field("\"x\":"), *y = field("\"y\":");
+                    if (!d || !car || !x || !y) continue;
+                    int cn = atoi(car), xi = atoi(x), yi = atoi(y);
+                    if (cn <= 0 || cn >= 100 || (!xi && !yi)) continue;   // 0,0 = no position fix
+                    if (abs(xi) > 32000 || abs(yi) > 32000) continue;
+                    fn(cn, xi, yi, isoToMs(d));
+                } else if (inside && len < sizeof(obj) - 1) obj[len++] = c;
+            }
+            return true;
+        }, openf1Token());
+    return code == 200 || code == 404;
+}
+
+// The circuit's shape is simply the line one car drove on a clean lap.
+static bool fetchOutline() {
+    static uint32_t failedAt = 0;
+    if (app.map->outlineCount && app.map->sessionKey == g_session.key) return true;
+    if (failedAt && millis() - failedAt < 20000) return false;
+    failedAt = millis();
+
+    JsonDocument f;
+    f[0]["driver_number"] = true; f[0]["date_start"] = true; f[0]["lap_duration"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    int lap = g_replay ? 5 : max(2, g_lap - 1);
+    if (openf1Get("/laps?session_key=" + String(g_session.key) + "&lap_number=" + String(lap), doc, &f) != 200) return false;
+    int car = 0;
+    float best = 0;
+    int64_t from = 0;
+    for (JsonObject l : doc.as<JsonArray>()) {
+        float dur = l["lap_duration"] | 0.0f;
+        const char *start = l["date_start"];
+        if (dur < 40 || !start || (best && dur >= best)) continue;
+        best = dur; car = l["driver_number"] | 0; from = isoToMs(start);
+    }
+    if (!car) return false;
+    int64_t to = from + (int64_t)(best * 1000);
+
+    static int16_t *px = (int16_t *)heap_caps_malloc(MAP_OUTLINE * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!px) return false;
+    int16_t *py = px + MAP_OUTLINE;
+    int n = 0;
+    fetchLocations("&driver_number=" + String(car) + "&date%3E=" + isoUtc(from / 1000) + "&date%3C=" + isoUtc(to / 1000 + 1),
+        [&](int, int x, int y, int64_t ms) {
+            if (ms < from || ms > to || n >= MAP_OUTLINE) return;
+            if (n && abs(x - px[n - 1]) + abs(y - py[n - 1]) < 40) return;
+            px[n] = x; py[n] = y; n++;
+        });
+    Serial.printf("[map] outline from car %d lap %d (%.1f s): %d points\n", car, lap, best, n);
+    if (n < 80) return false;
+    Lock l;
+    memcpy(app.map->ox, px, n * sizeof(int16_t));
+    memcpy(app.map->oy, py, n * sizeof(int16_t));
+    app.map->outlineCount = n;
+    app.map->sessionKey = g_session.key;
+    app.mapVersion++;
+    failedAt = 0;
+    return true;
+}
+
+// Keep car positions topped up ahead of what the map is showing. Called between the other live
+// requests, because a full round of those can take 20 s or more. A replay can fetch 40 s ahead;
+// a live race can't, so its map runs 25 s behind to stay smooth.
+static void mapTopUp() {
+    if (!app.mapWanted || !g_liveActive || !g_session.key) return;
+    if (!app.map) {
+        TrackMap *m = (TrackMap *)heap_caps_calloc(1, sizeof(TrackMap), MALLOC_CAP_SPIRAM);
+        if (!m) return;
+        Lock l;
+        app.map = m;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    int64_t offset = g_replay ? (int64_t)g_replayFrom * 1000 - g_replayStartedMs
+                              : (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 - 25000 - millis();
+    {
+        Lock l;
+        app.map->clockOffset = offset;
+    }
+    if (!fetchOutline()) return;
+
+    static time_t upTo = 0;
+    static int key = 0;
+    static uint32_t failedAt = 0;
+    if (failedAt && millis() - failedAt < 5000) return;
+    time_t show = (millis() + offset) / 1000;
+    if (key != g_session.key || upTo < show - 1 || upTo > show + 60) { upTo = show - 1; key = g_session.key; }
+    time_t target = min(g_replay ? show + 40 : (time_t)(tv.tv_sec - 4), upTo + 20);
+    if (target - upTo < 8) return;
+
+    int samples = 0;
+    uint32_t t0 = millis();
+    bool ok = fetchLocations("&date%3E" + isoUtc(upTo) + "&date%3C=" + isoUtc(target), [&](int car, int x, int y, int64_t ms) {
+        uint32_t step = ms / MAP_STEP_MS;
+        int slot = step % MAP_SLOTS;
+        Lock l;
+        TrackMap &m = *app.map;
+        if (m.step[slot] != step) {
+            m.step[slot] = step;
+            for (int c = 0; c < 100; c++) m.x[c][slot] = MAP_NONE;
+        }
+        if (m.x[car][slot] == MAP_NONE) { m.x[car][slot] = x; m.y[car][slot] = y; }
+        samples++;
+    });
+    if (!ok) Serial.printf("[map] car locations failed after %u ms, %d samples\n", (unsigned)(millis() - t0), samples);
+    failedAt = ok ? 0 : millis();
+    if (ok) upTo = target;
+}
+
 static void liveTick() {
     time_t now = time(nullptr);
     time_t T = g_replay ? g_replayFrom + (millis() - g_replayStartedMs) / 1000 : now - 3;
@@ -819,6 +961,8 @@ static void liveTick() {
         g_positionsUpTo = 0;
         g_lap = 0;
     }
+    const bool mapOpen = app.mapWanted;
+    mapTopUp();
     String sk = "?session_key=" + String(g_session.key);
     String Tiso = isoUtc(T);
     JsonDocument doc(PsramAllocator::instance());
@@ -837,6 +981,8 @@ static void liveTick() {
             g_positionsUpTo = T;
         }
     }
+
+    mapTopUp();
 
     // 2) gaps for everyone over the last few seconds
     char myGap[16] = "", myInt[16] = "";
@@ -859,10 +1005,12 @@ static void liveTick() {
         }
     }
 
-    // 3) car telemetry for our driver
+    mapTopUp();
+
+    // 3) car telemetry for our driver (skipped while the map is open, to stay under OpenF1's request limit)
     int speed = -1, gear = 0, throttle = 0;
     bool brake = false;
-    {
+    if (!mapOpen) {
         JsonDocument f;
         f[0]["speed"] = true; f[0]["n_gear"] = true; f[0]["throttle"] = true; f[0]["brake"] = true;
         doc.clear();
@@ -924,6 +1072,7 @@ static void liveTick() {
     // Publish
     Lock l;
     LiveData &L = app.live;
+    if (app.map) for (int n = 1; n < 100; n++) app.map->pos[n] = g_positions[n];
     L.active = true;
     L.replay = g_replay;
     copyStr(L.sessionName, sizeof(L.sessionName), g_session.name);
@@ -957,6 +1106,7 @@ static void liveTick() {
 
 // Acronym / team colour lookups for the UI's timing rows.
 const char *liveAcronym(int n) { return (n > 0 && n < 100) ? g_acronym[n] : ""; }
+bool liveIsMine(int n) { return n > 0 && n == g_myNumber; }
 const char *liveTeamColour(int n) { return (n > 0 && n < 100) ? g_teamColour[n] : ""; }
 
 // ---------------------------------------------------------------- task
@@ -989,6 +1139,7 @@ static void netTask(void *) {
             checkSession();
             g_nextSessionCheck = millis() + (g_liveActive ? 120 : 60) * 1000UL;
         }
+        mapTopUp();
         if (g_liveActive && g_session.key && (int32_t)(millis() - g_nextTick) >= 0) {
             g_nextTick = millis() + 10000;
             liveTick();
