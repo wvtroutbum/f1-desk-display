@@ -6,6 +6,7 @@
 #include "timeutil.h"
 #include "teams.h"
 #include "circuits.h"
+#include "peers.h"
 #include <WiFi.h>
 #include <algorithm>
 
@@ -631,15 +632,47 @@ static bool fetchNews() {
 
 // ---------------------------------------------------------------- OpenF1 (live + replay)
 
-// Free OpenF1 allows 30 requests/minute; stay under it.
-static uint32_t g_reqTimes[26];
-static int g_reqIdx = 0;
+// Free OpenF1 allows 30 requests a minute per internet connection, so displays on the same
+// network split it: 26 a minute between them (a little headroom for a phone or laptop).
+static const int OPENF1_PER_MINUTE = 26;
+static uint32_t g_reqTimes[OPENF1_PER_MINUTE];   // when our recent requests went out (0 = unused)
+static uint32_t g_backoffUntil = 0;              // after a "too many requests" answer
+
+static void waitMs(uint32_t ms) {   // wait without going deaf to the other displays
+    for (uint32_t t0 = millis(); millis() - t0 < ms;) { peersTick(); delay(ms - (millis() - t0) > 100 ? 100 : ms - (millis() - t0)); }
+}
+
+static int openf1Budget() {
+    int share = peersOpenF1Share();
+    int b = OPENF1_PER_MINUTE / share;
+    return b < 4 ? 4 : b;
+}
+
 static void openf1Throttle() {
-    uint32_t oldest = g_reqTimes[g_reqIdx];
-    if (oldest && millis() - oldest < 60000) delay(60000 - (millis() - oldest));
-    g_reqTimes[g_reqIdx] = millis();
-    g_reqIdx = (g_reqIdx + 1) % 26;
-    delay(350);   // and under 3 per second
+    peersNoteOpenF1Use();
+    for (;;) {
+        peersTick();
+        if (!peersSettled()) { waitMs(250); continue; }
+        if (g_backoffUntil && (int32_t)(millis() - g_backoffUntil) < 0) { waitMs(250); continue; }
+        g_backoffUntil = 0;
+        int used = 0;
+        uint32_t oldest = 0;
+        for (uint32_t t : g_reqTimes)
+            if (t && millis() - t < 60000) { used++; if (!oldest || (int32_t)(t - oldest) < 0) oldest = t; }
+        if (used < openf1Budget()) break;
+        waitMs(oldest ? 60000 - (millis() - oldest) + 5 : 250);
+    }
+    int slot = 0;   // reuse the oldest entry
+    for (int i = 1; i < OPENF1_PER_MINUTE; i++)
+        if (!g_reqTimes[i] || (g_reqTimes[slot] && (int32_t)(g_reqTimes[i] - g_reqTimes[slot]) < 0)) slot = i;
+    g_reqTimes[slot] = millis() | 1;
+    waitMs(350);   // and under 3 per second
+}
+
+// OpenF1 said "too many requests": someone else on this connection is using it too. Pause.
+static void openf1TooMany() {
+    g_backoffUntil = millis() + 20000;
+    Serial.printf("[openf1] too many requests; pausing 20 s (sharing with %d display(s))\n", peersOpenF1Share());
 }
 
 static String g_token;
@@ -666,6 +699,7 @@ static const char *openf1Token() {
 static int openf1Get(const String &pathAndQuery, JsonDocument &doc, const JsonDocument *filter) {
     openf1Throttle();
     int code = httpGetJson(String(OPENF1) + pathAndQuery, doc, filter, openf1Token());
+    if (code == 429) openf1TooMany();
     if (code == 404) {   // OpenF1 answers 404 when nothing matches (e.g. no position changes yet)
         doc.clear();
         doc.to<JsonArray>();
@@ -853,6 +887,7 @@ static bool fetchLocations(const String &query, const std::function<void(int car
             }
             return true;
         }, openf1Token());
+    if (code == 429) openf1TooMany();
     return code == 200 || code == 404;
 }
 
@@ -1209,7 +1244,7 @@ static void netTask(void *) {
         }
 
         otaTick();
-        delay(250);
+        waitMs(250);
     }
 }
 
