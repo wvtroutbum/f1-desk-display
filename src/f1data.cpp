@@ -905,13 +905,74 @@ static bool fetchOutline() {
 // Keep car positions topped up ahead of what the map is showing. Called between the other live
 // requests, because a full round of those can take 20 s or more. A replay can fetch 40 s ahead;
 // a live race can't, so its map runs 25 s behind to stay smooth.
+static uint8_t segmentColour(JsonVariant v) {
+    if (v.isNull()) return SEG_NONE;
+    switch (v.as<int>()) {
+    case 2048: return SEG_YELLOW;
+    case 2049: return SEG_GREEN;
+    case 2051: return SEG_PURPLE;
+    case 2064: return SEG_PIT;
+    case 0: return SEG_NONE;
+    default: return SEG_OTHER;
+    }
+}
+
+// Each car's recent laps with their mini-sector colours and sector times. Laps only change as cars
+// complete them, so every 8 s is plenty.
+static void sectorsTopUp(time_t show) {
+    static uint32_t lastAt = 0;
+    if (!app.sectorsWanted || (lastAt && millis() - lastAt < 8000)) return;
+    lastAt = millis();
+    JsonDocument f;
+    f[0]["driver_number"] = true; f[0]["lap_number"] = true; f[0]["date_start"] = true;
+    for (const char *k : {"duration_sector_1", "duration_sector_2", "duration_sector_3",
+                          "segments_sector_1", "segments_sector_2", "segments_sector_3"}) f[0][k] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    time_t until = g_replay ? show + 45 : time(nullptr);
+    if (openf1Get("/laps?session_key=" + String(g_session.key) + "&date_start%3E=" + isoUtc(show - 200) +
+                  "&date_start%3C=" + isoUtc(until), doc, &f) != 200) return;
+    int rows = 0;
+    Lock l;
+    for (JsonObject r : doc.as<JsonArray>()) {
+        int n = r["driver_number"] | 0, lapNo = r["lap_number"] | 0;
+        const char *start = r["date_start"];
+        if (n <= 0 || n >= 100 || lapNo <= 0 || !start) continue;
+        SectorLap *slot = app.map->laps[n];
+        SectorLap &dst = slot[0].lap == lapNo ? slot[0] : slot[1].lap == lapNo ? slot[1]
+                       : slot[0].lap <= slot[1].lap ? slot[0] : slot[1];
+        if (dst.lap > lapNo) continue;   // older than both laps we already hold
+        SectorLap lap = {};
+        lap.lap = lapNo;
+        lap.startMs = isoToMs(start);
+        int k = 0;
+        for (int s = 0; s < 3; s++) {
+            char key[24];
+            snprintf(key, sizeof(key), "duration_sector_%d", s + 1);
+            lap.durMs[s] = (int32_t)((r[key] | 0.0f) * 1000);
+            snprintf(key, sizeof(key), "segments_sector_%d", s + 1);
+            for (JsonVariant v : r[key].as<JsonArray>()) {
+                if (k >= MAX_SEGMENTS) break;
+                lap.seg[k++] = segmentColour(v);
+                lap.count[s]++;
+            }
+        }
+        dst = lap;
+        rows++;
+    }
+    app.sectorsVersion++;
+    Serial.printf("[sectors] %d laps\n", rows);
+}
+
+// The clock the map and mini-sector screens show: a replay's own clock, or 25 s behind real time
+// in a live race (so data can arrive before it's needed). Also does the fetching for whichever is open.
 static void mapTopUp() {
-    if (!app.mapWanted || !g_liveActive || !g_session.key) return;
+    if (!(app.mapWanted || app.sectorsWanted) || !g_liveActive || !g_session.key) return;
     if (!app.map) {
         TrackMap *m = (TrackMap *)heap_caps_calloc(1, sizeof(TrackMap), MALLOC_CAP_SPIRAM);
         if (!m) return;
         Lock l;
         app.map = m;
+        for (int n = 1; n < 100; n++) m->pos[n] = g_positions[n];
     }
     struct timeval tv;
     gettimeofday(&tv, nullptr);
@@ -921,6 +982,8 @@ static void mapTopUp() {
         Lock l;
         app.map->clockOffset = offset;
     }
+    sectorsTopUp((millis() + offset) / 1000);
+    if (!app.mapWanted) return;
     if (!fetchOutline()) return;
 
     static time_t upTo = 0;
@@ -961,7 +1024,7 @@ static void liveTick() {
         g_positionsUpTo = 0;
         g_lap = 0;
     }
-    const bool mapOpen = app.mapWanted;
+    const bool mapOpen = app.mapWanted || app.sectorsWanted;
     mapTopUp();
     String sk = "?session_key=" + String(g_session.key);
     String Tiso = isoUtc(T);

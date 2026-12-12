@@ -49,6 +49,7 @@ and a redraw in `ui.cpp` when the version changes.
 | RSS (formula1.com, Autosport) | Headlines, filtered for your driver and team | `fetchNews` |
 | OpenF1 (`api.openf1.org`) | Live timing: positions, gaps, tyres, car data, race control | `checkSession`, `liveTick` |
 | OpenF1 car locations | The track map: circuit outline (one car's clean lap) and where every car is | `fetchOutline`, `mapTopUp` |
+| OpenF1 laps (segments) | Mini-sectors: each segment's colour and the sector times, per car per lap | `sectorsTopUp` |
 | GitHub Releases | New firmware | `src/ota.cpp` |
 
 Every request is HTTPS and checks the server's certificate (`src/net.cpp`). JSON is parsed with
@@ -63,6 +64,10 @@ no race is on. Look for `g_replay` in `f1data.cpp`.
 it is fetched only while the map is open, compressed, and read as a stream. `mapTopUp()` keeps
 up to 40 seconds of positions buffered in a replay; a live race can't be fetched ahead, so its map
 runs 25 seconds behind. The UI works out where each car is ten times a second from that buffer.
+
+**Mini-sectors** share the map's clock. OpenF1 gives each lap's segment colours and its three sector
+times but not where each segment ends, so the UI spreads a sector's segments evenly over its time
+and lights each one when the shown time passes it.
 
 ## Files
 
