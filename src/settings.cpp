@@ -65,3 +65,20 @@ void startTimeSync() {
     // HTTPS request goes out at once, and each crash restarts into the same race.
     configTzTime(TIMEZONES[settings.tzIndex].posix, "216.239.35.0", "216.239.35.4", "216.239.35.8");
 }
+
+void wifiRemember(const char *ssid, const char *pass) {
+    Preferences p;
+    p.begin("f1wifi", false);
+    if (p.getString("ssid", "") != ssid) p.putString("ssid", ssid);
+    if (p.getString("pass", "") != pass) p.putString("pass", pass);
+    p.end();
+}
+
+bool wifiRecall(String &ssid, String &pass) {
+    Preferences p;
+    if (!p.begin("f1wifi", true)) return false;
+    ssid = p.getString("ssid", "");
+    pass = p.getString("pass", "");
+    p.end();
+    return ssid.length() > 0;
+}

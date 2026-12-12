@@ -4,6 +4,7 @@
 void uiInit();
 void uiTick();                 // call from loop(): pulls new data into the screens
 void uiShowWifiSetup(const char *message = nullptr);
+void wifiBeginSaved();   // join the remembered network
 void uiShowStatus();
 void uiApplyBrightness();
 

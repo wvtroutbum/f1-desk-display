@@ -37,7 +37,9 @@ static void touchCb(lv_indev_t *, lv_indev_data_t *data) {
 
 static bool haveSavedWifi() {
     wifi_config_t conf;
-    return esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0];
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0]) return true;
+    String ssid, pass;
+    return wifiRecall(ssid, pass);
 }
 
 static void logMemory() {
@@ -81,7 +83,7 @@ void setup() {
     }
 #endif
     WiFi.setAutoReconnect(true);
-    if (haveSavedWifi()) WiFi.begin();
+    if (haveSavedWifi()) wifiBeginSaved();
     else uiShowWifiSetup("Welcome! Pick your home Wi-Fi to get started.");
 
     startTimeSync();
@@ -97,6 +99,13 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) {
         wifiLostAt = 0;
         promptedWifi = false;
+        static bool copied = false;   // once per start: keep our own copy of the network in use
+        if (!copied) {
+            copied = true;
+            wifi_config_t conf;
+            if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0])
+                wifiRemember((const char *)conf.sta.ssid, (const char *)conf.sta.password);
+        }
     } else if (haveSavedWifi()) {
         if (!wifiLostAt) wifiLostAt = millis();
         if (!promptedWifi && millis() - wifiLostAt > 45000) {
