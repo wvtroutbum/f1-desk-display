@@ -57,7 +57,13 @@ static void displayInit() {
     esp_lcd_dsi_bus_config_t busCfg = {
         .bus_id = 0,
         .num_data_lanes = 2,
+#if CONFIG_ESP32P4_SELECTS_REV_LESS_V3
+        // Early P4 chips (rev v1.x) can only feed the D-PHY PLL from PLL_F20M / F25M / RC_FAST;
+        // the v3 default (XTAL) makes esp_lcd_new_dsi_bus() abort on them.
+        .phy_clk_src = MIPI_DSI_PHY_PLLREF_CLK_SRC_DEFAULT_LEGACY,
+#else
         .phy_clk_src = MIPI_DSI_PHY_PLLREF_CLK_SRC_DEFAULT,
+#endif
         .lane_bit_rate_mbps = 1000,
     };
     check(esp_lcd_new_dsi_bus(&busCfg, &bus), "DSI bus");
