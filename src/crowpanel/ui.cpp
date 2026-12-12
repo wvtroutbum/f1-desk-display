@@ -802,7 +802,7 @@ static struct {
     int n;
     uint32_t version;               // app.mapVersion the outline was fitted for
     float scale, cosA, sinA, offX, offY;
-    struct Car { int16_t x, y; bool shown; uint32_t color; } car[100];
+    struct Car { int16_t x, y; bool shown, stopped; uint32_t color; } car[100];
     uint8_t order[30];              // order[position] = car number
     int mine, leader;
     TeamTheme theme;
@@ -909,13 +909,13 @@ static void drawMap(lv_event_t *e) {
         bool mine = n == M.mine, named = mine || n == M.leader;
         lv_area_t a = carArea(c.x, c.y, named);
         if (!c.shown || !visible(a.x1, a.y1, a.x2, a.y2)) return;
-        int r = mine ? SY(9) : SY(6);
+        int r = mine ? SY(9) : c.stopped ? SY(5) : SY(6);
         lv_draw_rect_dsc_t d;
         lv_draw_rect_dsc_init(&d);
-        d.bg_color = lv_color_hex(c.color);
+        d.bg_color = lv_color_hex(c.stopped ? 0x111111 : c.color);   // stopped (retired, parked): a hollow grey ring
         d.radius = LV_RADIUS_CIRCLE;
-        d.border_color = lv_color_hex(mine ? 0xFFFFFF : 0x111111);
-        d.border_width = mine ? SY(3) : 1;
+        d.border_color = lv_color_hex(mine ? 0xFFFFFF : c.stopped ? 0x6A6A6A : 0x111111);
+        d.border_width = mine ? SY(3) : c.stopped ? 2 : 1;
         lv_area_t dot = {c.x - r, c.y - r, c.x + r, c.y + r};
         lv_draw_rect(layer, &d, &dot);
         if (named) {
@@ -952,7 +952,7 @@ static void drawMap(lv_event_t *e) {
         lv_draw_rect(layer, &d, &sa);
         char num[4];
         snprintf(num, sizeof(num), "%d", p);
-        lb.color = lv_color_hex(mine ? 0x111111 : 0xFFFFFF);
+        lb.color = lv_color_hex(mine ? 0x111111 : M.car[n].stopped ? 0x6A6A6A : 0xFFFFFF);
         lb.text = num;
         lb.text_local = 1;
         int ty = y + (rowH - fh) / 2;
@@ -991,7 +991,7 @@ static void mapFrame() {
     }
     if (!M.n) return;
 
-    static struct { float x, y; bool ok; } now[100];
+    static struct { float x, y; bool ok, stopped; } now[100];
     uint8_t order[30] = {0};
     {
         Lock l;
@@ -1010,6 +1010,10 @@ static void mapFrame() {
                     now[n].y += (m.y[n][b] - now[n].y) * f;
                 }
             }
+            // A car that hasn't moved 5 m in 10 s has stopped: retired, or parked in the pits.
+            int back = (step + MAP_SLOTS - 20) % MAP_SLOTS;
+            now[n].stopped = now[n].ok && m.step[back] == step - 20 && m.x[n][back] != MAP_NONE &&
+                             abs(m.x[n][back] - m.x[n][a]) + abs(m.y[n][back] - m.y[n][a]) < 50;
             if (m.pos[n] > 0 && m.pos[n] < 30) order[m.pos[n]] = n;
         }
     }
@@ -1029,6 +1033,15 @@ static void mapFrame() {
         if (!now[n].ok) continue;   // no fresh sample: leave it where it was
         int sx, sy;
         mapToScreen(now[n].x, now[n].y, sx, sy);
+        if (now[n].stopped != c.stopped) {   // restyle the dot and its row in the running order
+            c.stopped = now[n].stopped;
+            lv_area_t column = {SX(MAP_W), 0, SCREEN_W - 1, SCREEN_H - 1};
+            lv_obj_invalidate_area(M.canvas, &column);
+            if (c.shown) {
+                lv_area_t here = carArea(c.x, c.y, n == M.mine || n == M.leader);
+                lv_obj_invalidate_area(M.canvas, &here);
+            }
+        }
         if (c.shown && sx == c.x && sy == c.y) continue;
         bool named = n == M.mine || n == M.leader;
         lv_area_t area = carArea(sx, sy, named);
