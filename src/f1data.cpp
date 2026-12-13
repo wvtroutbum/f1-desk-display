@@ -7,6 +7,7 @@
 #include "teams.h"
 #include "circuits.h"
 #include "peers.h"
+#include "driver_images.h"
 #include <WiFi.h>
 #include <algorithm>
 
@@ -1252,8 +1253,51 @@ const char *liveTeamColour(int n) { return (n > 0 && n < 100) ? g_teamColour[n] 
 
 // ---------------------------------------------------------------- task
 
+// ---------------------------------------------------------------- driver photo and car picture
+
+// Boards without the driver page pictures (the T-Display test board) get these do-nothing versions.
+__attribute__((weak)) bool driverImagesLoad(int, const char *, const char *) { return true; }
+
+// F1's image server names pictures by its own driver id ("oscpia01") and team slug ("mclaren").
+// OpenF1's driver list has both: the id inside headshot_url, the slug from team_name.
+static bool fetchDriverImages() {
+    char acr[4] = "";
+    const int driver = settings.driverNumber;
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) copyStr(acr, sizeof(acr), d->code);
+    }
+    if (!acr[0]) return false;
+    JsonDocument filter;
+    filter[0]["headshot_url"] = true; filter[0]["team_name"] = true;
+    JsonDocument doc(PsramAllocator::instance());
+    if (openf1Get(String("/drivers?session_key=latest&name_acronym=") + acr, doc, &filter) != 200) return false;
+    JsonArray list = doc.as<JsonArray>();
+    if (list.size() == 0) return false;
+    JsonObject d = list[list.size() - 1];
+    char team[32] = "", code[16] = "";
+    int n = 0;
+    for (const char *p = d["team_name"] | ""; *p && n < (int)sizeof(team) - 1; p++)
+        if (isalnum((unsigned char)*p)) team[n++] = tolower((unsigned char)*p);
+    team[n] = 0;
+    const char *hs = d["headshot_url"] | "";
+    const char *end = strstr(hs, ".png.transform");
+    if (end) {
+        const char *start = end;
+        while (start > hs && start[-1] != '/') start--;
+        size_t len = min((size_t)(end - start), sizeof(code) - 1);
+        memcpy(code, start, len);
+        code[len] = 0;
+        for (char *c = code; *c; c++) *c = tolower((unsigned char)*c);
+    }
+    if (!team[0]) return false;
+    return driverImagesLoad(driver, code, team);
+}
+
 static void netTask(void *) {
-    uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0;
+    uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0, nextImages = 0;
+    int imagesFor = 0;   // driver whose pictures are on screen
     bool lastReplaySetting = settings.replayMode;
     int lastDriver = settings.driverNumber;
 
@@ -1272,6 +1316,14 @@ static void netTask(void *) {
         }
 
         if ((int32_t)(ms - nextDrivers) >= 0) nextDrivers = ms + (fetchDrivers() ? 10 : 1) * 60000UL;
+        // Driver pictures come first after a driver change, so they don't wait for results and news.
+        if (settings.driverNumber != imagesFor) {
+            imagesFor = settings.driverNumber;
+            nextImages = 0;
+        }
+        // Once per driver; if anything is missing (no driver list yet, F1 lacks a picture), retry in 5 min.
+        if (imagesFor && nextImages != UINT32_MAX && (int32_t)(millis() - nextImages) >= 0)
+            nextImages = fetchDriverImages() ? UINT32_MAX : millis() + 5 * 60000UL;
         if ((int32_t)(ms - nextResult) >= 0) nextResult = ms + (fetchLastRace() ? 10 : 1) * 60000UL;
         if ((int32_t)(ms - nextSchedule) >= 0) nextSchedule = ms + (fetchSchedule() ? 60 : 2) * 60000UL;
         if ((int32_t)(ms - nextNews) >= 0) nextNews = ms + (fetchNews() ? 15 : 2) * 60000UL;
