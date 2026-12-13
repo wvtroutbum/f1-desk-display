@@ -3,6 +3,7 @@
 #include "ui.h"
 #include "app_state.h"
 #include "settings.h"
+#include "radio_audio.h"
 #include "teams.h"
 #include "circuits.h"
 #include "ota.h"
@@ -1344,6 +1345,91 @@ static void openSectors(lv_event_t *) {
     if (old) lv_obj_delete(old);
 }
 
+// ---------------------------------------------------------------- team radio banner
+
+// A pill on the top layer over the live, map and sector screens while a clip plays (or, without a
+// speaker, for a few seconds when one aired). Tap it to hear the clip again.
+static struct {
+    lv_obj_t *box, *stripe, *who, *state;
+    uint32_t lastSeq;
+    uint32_t shownAt;
+    char url[208];
+} R;
+
+static void onRadioTap(lv_event_t *) {
+    if (R.url[0] && radioHasSpeaker()) {
+        radioPlay(R.url, settings.radioVolume);
+        R.shownAt = millis();
+    }
+}
+
+static void radioBanner(int driver) {
+    if (!R.box) {
+        R.box = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(R.box);
+        lv_obj_set_size(R.box, SX(380), SY(56));
+        lv_obj_align(R.box, LV_ALIGN_TOP_MID, 0, SY(54));
+        lv_obj_set_style_bg_color(R.box, lv_color_hex(0x1C1C1C), 0);
+        lv_obj_set_style_bg_opa(R.box, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(R.box, SY(28), 0);
+        lv_obj_set_style_border_width(R.box, 2, 0);
+        lv_obj_set_style_shadow_width(R.box, SY(18), 0);
+        lv_obj_set_style_shadow_opa(R.box, LV_OPA_60, 0);
+        lv_obj_add_flag(R.box, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(R.box, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(R.box, onRadioTap, LV_EVENT_CLICKED, nullptr);
+        R.stripe = lv_obj_create(R.box);
+        lv_obj_remove_style_all(R.stripe);
+        lv_obj_set_size(R.stripe, SX(6), SY(32));
+        lv_obj_set_style_bg_opa(R.stripe, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(R.stripe, 3, 0);
+        lv_obj_align(R.stripe, LV_ALIGN_LEFT_MID, SX(20), 0);
+        lv_obj_t *t = text(R.box, &F_SMALL, 0xA8A8A8, 0, 0, "TEAM RADIO");
+        spaced(t, 2);
+        lv_obj_align(t, LV_ALIGN_LEFT_MID, SX(36), 0);
+        R.who = text(R.box, &F_LARGE, 0xFFFFFF, 0, 0, "");
+        lv_obj_align(R.who, LV_ALIGN_LEFT_MID, SX(160), 0);
+        R.state = text(R.box, &F_SMALL, 0xA8A8A8, 0, 0, "");
+        spaced(R.state, 1);
+        lv_obj_align(R.state, LV_ALIGN_RIGHT_MID, SX(-22), 0);
+    }
+    const char *tc = liveTeamColour(driver);
+    uint32_t c = tc && *tc ? strtoul(tc, nullptr, 16) : 0xFFFFFF;
+    lv_obj_set_style_bg_color(R.stripe, lv_color_hex(c), 0);
+    lv_obj_set_style_border_color(R.box, lv_color_hex(c), 0);
+    lv_label_set_text(R.who, liveAcronym(driver));
+    lv_obj_remove_flag(R.box, LV_OBJ_FLAG_HIDDEN);
+    R.shownAt = millis();
+}
+
+// Five times a second: announce/play any clip whose air time the shown race has reached.
+static void radioTick(bool liveActive, bool onLiveScreen) {
+    if (R.box && !lv_obj_has_flag(R.box, LV_OBJ_FLAG_HIDDEN)) {
+        bool keep = onLiveScreen && (radioPlaying() || millis() - R.shownAt < (radioHasSpeaker() ? 2500u : 10000u));
+        if (!keep) lv_obj_add_flag(R.box, LV_OBJ_FLAG_HIDDEN);
+        else lv_label_set_text(R.state, radioHasSpeaker() ? (radioPlaying() ? LV_SYMBOL_VOLUME_MAX "  PLAYING" : "TAP TO REPLAY") : "");
+    }
+    RadioClip next = {};
+    int64_t shownNow;
+    {
+        Lock l;
+        if (!liveActive) { R.lastSeq = app.radioSeq; return; }
+        shownNow = (int64_t)millis() + app.live.shownOffsetMs;
+        while (R.lastSeq < app.radioSeq) {
+            const RadioClip &c = app.radio[(R.lastSeq + 1) % RADIO_CLIPS];
+            if (c.seq != R.lastSeq + 1) { R.lastSeq++; continue; }   // overwritten before we got to it
+            if (c.atMs > shownNow + 500) break;                       // not aired yet (replay looks ahead)
+            R.lastSeq++;
+            if (shownNow - c.atMs < 90000) { next = c; break; }       // skip anything long past
+        }
+    }
+    if (!next.seq || !onLiveScreen || !settings.radioMode) return;
+    strlcpy(R.url, next.url, sizeof(R.url));
+    radioBanner(next.driver);
+    if (radioHasSpeaker()) radioPlay(next.url, settings.radioVolume);
+    Serial.printf("[radio] %s at %lld\n", liveAcronym(next.driver), (long long)next.atMs);
+}
+
 // ---------------------------------------------------------------- text entry (keyboard)
 
 static struct {
@@ -1623,6 +1709,20 @@ static void onBrightness(lv_event_t *e) {
     uiApplyBrightness();
 }
 static void onBrightnessDone(lv_event_t *) { settingsSave(); }
+static void onRadioMode(lv_event_t *e) {
+    settings.radioMode = lv_dropdown_get_selected((lv_obj_t *)lv_event_get_target(e));
+    settingsSave();
+}
+static void onRadioVolume(lv_event_t *e) {
+    settings.radioVolume = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    radioSetVolume(settings.radioVolume);
+}
+static void onRadioVolumeDone(lv_event_t *) {
+    uint32_t t0 = millis();
+    settingsSave();
+    Serial.printf("[radio] volume %d saved in %lu ms\n", settings.radioVolume, (unsigned long)(millis() - t0));
+}
+static void onRadioTest(lv_event_t *) { radioTestTone(settings.radioVolume); }
 static void onCheckUpdate(lv_event_t *) {
     app.updateCheckRequested = true;
     lv_label_set_text(otaLbl, "Checking for updates…");
@@ -1731,6 +1831,21 @@ static void openSettings() {
     lv_obj_add_event_cb(sl, onBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(sl, onBrightnessDone, LV_EVENT_RELEASED, nullptr);
 
+    r = settingsRow("Team radio", radioHasSpeaker() ? "Clips F1 publishes during a race, played as they air"
+                                                    : "Shows when a clip airs (this display has no speaker)");
+    rightDropdown(r, "Off\nMy driver\nAll drivers", settings.radioMode, onRadioMode, 220);
+    if (radioHasSpeaker()) {
+        r = settingsRow("Radio volume");
+        lv_obj_t *vs = lv_slider_create(r);
+        lv_obj_set_width(vs, SX(230));
+        lv_slider_set_range(vs, 0, 100);
+        lv_slider_set_value(vs, settings.radioVolume, LV_ANIM_OFF);
+        lv_obj_align(vs, LV_ALIGN_RIGHT_MID, SX(-130), 0);
+        lv_obj_add_event_cb(vs, onRadioVolume, LV_EVENT_VALUE_CHANGED, nullptr);
+        lv_obj_add_event_cb(vs, onRadioVolumeDone, LV_EVENT_RELEASED, nullptr);
+        rightButton(r, "Test", onRadioTest, 110);
+    }
+
     String ssid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("Not connected");
     r = settingsRow("Wi-Fi", ssid.c_str());
     rightButton(r, "Change network", onWifi);
@@ -1833,6 +1948,13 @@ void uiTick() {
     app.mapWanted = mapOpen;   // the network task only fetches car positions while they're on screen
     const bool sectorsOpen = otaPct < 0 && scrSectors && lv_screen_active() == scrSectors;
     app.sectorsWanted = sectorsOpen;
+    {
+        static uint32_t lastRadio = 0;
+        if (millis() - lastRadio >= 200) {
+            lastRadio = millis();
+            radioTick(liveActive, otaPct < 0 && (mapOpen || sectorsOpen || lv_screen_active() == scrLive));
+        }
+    }
 
     if (otaPct >= 0) {
         loadScreen(scrUpdate);
