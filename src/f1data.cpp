@@ -1172,14 +1172,15 @@ static void liveTick() {
     }
 
     // 5) team radio every 20 s. F1 publishes a selection of clips (a handful per driver per race).
-    // In a replay we look 30 s ahead so each clip can be played the moment it aired.
+    // In a replay we look 60 s ahead so each clip can be played the moment it aired, even when
+    // sharing OpenF1 with other displays stretches the gap between checks.
     struct NewClip { int64_t atMs; int driver; char url[208]; };
     NewClip clips[RADIO_CLIPS];
     int nClips = 0;
     if (settings.radioMode && g_myNumber && (int32_t)(millis() - g_nextRadio) >= 0) {
         g_nextRadio = millis() + 20000;
         if (!g_radioUpTo) g_radioUpTo = T;   // nothing from before we started watching
-        time_t upTo = g_replay ? T + 30 : T;
+        time_t upTo = g_replay ? T + 60 : T;
         if (upTo > g_radioUpTo) {
             JsonDocument f;
             f[0]["driver_number"] = true; f[0]["date"] = true; f[0]["recording_url"] = true;
