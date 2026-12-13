@@ -1713,7 +1713,16 @@ static void onRadioMode(lv_event_t *e) {
     settings.radioMode = lv_dropdown_get_selected((lv_obj_t *)lv_event_get_target(e));
     settingsSave();
 }
-static void onRadioVolume(lv_event_t *e) { settings.radioVolume = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e)); }
+static void onRadioVolume(lv_event_t *e) {
+    settings.radioVolume = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    radioSetVolume(settings.radioVolume);
+}
+static void onRadioVolumeDone(lv_event_t *) {
+    uint32_t t0 = millis();
+    settingsSave();
+    Serial.printf("[radio] volume %d saved in %lu ms\n", settings.radioVolume, (unsigned long)(millis() - t0));
+}
+static void onRadioTest(lv_event_t *) { radioTestTone(settings.radioVolume); }
 static void onCheckUpdate(lv_event_t *) {
     app.updateCheckRequested = true;
     lv_label_set_text(otaLbl, "Checking for updates…");
@@ -1828,12 +1837,13 @@ static void openSettings() {
     if (radioHasSpeaker()) {
         r = settingsRow("Radio volume");
         lv_obj_t *vs = lv_slider_create(r);
-        lv_obj_set_width(vs, SX(300));
+        lv_obj_set_width(vs, SX(230));
         lv_slider_set_range(vs, 0, 100);
         lv_slider_set_value(vs, settings.radioVolume, LV_ANIM_OFF);
-        lv_obj_align(vs, LV_ALIGN_RIGHT_MID, SX(-10), 0);
+        lv_obj_align(vs, LV_ALIGN_RIGHT_MID, SX(-130), 0);
         lv_obj_add_event_cb(vs, onRadioVolume, LV_EVENT_VALUE_CHANGED, nullptr);
-        lv_obj_add_event_cb(vs, onBrightnessDone, LV_EVENT_RELEASED, nullptr);   // saves all settings
+        lv_obj_add_event_cb(vs, onRadioVolumeDone, LV_EVENT_RELEASED, nullptr);
+        rightButton(r, "Test", onRadioTest, 110);
     }
 
     String ssid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("Not connected");

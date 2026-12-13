@@ -30,6 +30,14 @@ touch, V3.0 board), with a 9" version for the **CrowPanel Advance 9.0" ESP32-P4*
 **Test mode** (Settings) replays the last 15 minutes of the most recent race through the live
 screen as if it were happening now — free, and the easiest way to check everything works.
 
+**Team radio.** F1 publishes a selection of drivers' radio clips during each race. The 9" plays
+them through its speaker (Settings → Team radio, Radio volume, Test); the 7" shows a banner only,
+because its speaker pins are shared with the screen.
+
+**Power.** Run the 9" from a 5 V charger rated 2 A or more. A shared USB hub port can't supply the
+screen plus the speaker at high volume: the voltage dips and the display restarts (Settings → Last
+restart shows "Power dip (brownout)").
+
 ## First-time flashing (USB)
 
 1. Install [PlatformIO](https://platformio.org/install/cli) (or the VS Code extension).

@@ -19,6 +19,10 @@ static I2SClass i2s;
 static QueueHandle_t queue;
 static volatile bool busy = false;
 static volatile bool stopRequested = false;
+static volatile int liveGain = 0;   // 0..4096, read for every frame so the slider works mid-clip
+
+static int gainFor(int volume) { volume = constrain(volume, 0, 100); return volume * volume * 4096 / 10000; }
+void radioSetVolume(int volume) { liveGain = gainFor(volume); }
 struct Request { char url[208]; int volume; };
 
 bool radioHasSpeaker() { return true; }
@@ -65,7 +69,7 @@ static void play(uint8_t *data, size_t len, int volume) {
         return;
     }
     // Loudness on a curve so the low end of the slider is usable: gain 0..1 in 1/4096 steps.
-    int gain = volume * volume * 4096 / 10000;
+    liveGain = gainFor(volume);
     unsigned char *p = data;
     int left = (int)len;
     int rate = 0, frames = 0;
@@ -90,6 +94,7 @@ static void play(uint8_t *data, size_t len, int volume) {
             }
         }
         int n = fi.outputSamps / fi.nChans;   // samples per channel
+        const int gain = liveGain;
         for (int i = 0; i < n; i++) {
             int l = fi.nChans == 2 ? pcm[2 * i] : pcm[i];
             int r = fi.nChans == 2 ? pcm[2 * i + 1] : pcm[i];
@@ -111,6 +116,35 @@ static void play(uint8_t *data, size_t len, int volume) {
     free(out);
 }
 
+// Two quick rising notes, ~0.6 s, so the volume can be tried without downloading anything.
+static void chime(int volume) {
+    const int RATE = 48000;
+    liveGain = gainFor(volume);
+    i2s.setPins(PIN_BCLK, PIN_WS, PIN_DOUT);
+    if (!i2s.begin(I2S_MODE_STD, RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) return;
+    digitalWrite(PIN_AMP_POWER, LOW);
+    int16_t buf[256 * 2];
+    const struct { float hz; int ms; } notes[] = {{880, 220}, {1318.5f, 380}};
+    for (auto &nt : notes) {
+        int total = RATE * nt.ms / 1000;
+        float phase = 0, step = 2 * PI * nt.hz / RATE;
+        for (int done = 0; done < total && !stopRequested;) {
+            int n = min(256, total - done);
+            for (int i = 0; i < n; i++, done++) {
+                float env = expf(-4.0f * done / total) * min(1.0f, done / 240.0f);   // soft attack, decay
+                int v = (int)(sinf(phase) * 20000 * env) * liveGain / 4096;
+                phase += step;
+                buf[2 * i] = buf[2 * i + 1] = (int16_t)v;
+            }
+            i2s.write((const uint8_t *)buf, n * 4);
+        }
+    }
+    memset(buf, 0, sizeof(buf));
+    for (int i = 0; i < 20; i++) i2s.write((const uint8_t *)buf, sizeof(buf));
+    i2s.end();
+    digitalWrite(PIN_AMP_POWER, HIGH);
+}
+
 static void audioTask(void *) {
     uint8_t *buf = (uint8_t *)heap_caps_malloc(MAX_CLIP, MALLOC_CAP_SPIRAM);
     Request req;
@@ -118,6 +152,7 @@ static void audioTask(void *) {
         xQueueReceive(queue, &req, portMAX_DELAY);
         busy = true;
         stopRequested = false;
+        if (!req.url[0]) { chime(req.volume); busy = false; continue; }
         size_t len = buf ? download(req.url, buf) : 0;
         Request newer;   // a newer request arrived while downloading: play that one instead
         if (xQueuePeek(queue, &newer, 0) == pdTRUE) { busy = false; continue; }
@@ -126,13 +161,19 @@ static void audioTask(void *) {
     }
 }
 
-void radioPlay(const char *url, int volume) {
+static void startTask() {
     if (!queue) {
         pinMode(PIN_AMP_POWER, OUTPUT);
         digitalWrite(PIN_AMP_POWER, HIGH);   // amplifier off until a clip plays
         queue = xQueueCreate(1, sizeof(Request));
         xTaskCreatePinnedToCore(audioTask, "radio", 12288, nullptr, 2, nullptr, 0);
     }
+}
+
+void radioTestTone(int volume) { radioPlay("", volume); }
+
+void radioPlay(const char *url, int volume) {
+    startTask();
     Request r = {};
     strlcpy(r.url, url, sizeof(r.url));
     r.volume = constrain(volume, 0, 100);
@@ -144,4 +185,6 @@ void radioPlay(const char *url, int volume) {
 bool radioHasSpeaker() { return false; }
 void radioPlay(const char *, int) {}
 bool radioPlaying() { return false; }
+void radioSetVolume(int) {}
+void radioTestTone(int) {}
 #endif

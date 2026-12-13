@@ -6,3 +6,5 @@
 bool radioHasSpeaker();                       // true if this board can play clips
 void radioPlay(const char *url, int volume);  // download and play an MP3 clip (replaces any playing one)
 bool radioPlaying();                          // downloading or playing right now
+void radioSetVolume(int volume);              // 0..100, applies to a clip already playing
+void radioTestTone(int volume);               // short built-in chime, to try the volume
