@@ -111,6 +111,17 @@ struct LiveData {
     TimingRow top[3];
     int   topCount;
     char  raceControl[160];
+    int64_t shownOffsetMs; // millis() + this = the moment (UTC ms) the live screen is showing
+};
+
+// Team radio clips F1 has published, newest last. The network task adds them (filtered by the
+// radio setting); the UI plays/announces each one once the shown time reaches it.
+constexpr int RADIO_CLIPS = 8;
+struct RadioClip {
+    uint32_t seq;        // 1, 2, 3... (0 = empty slot)
+    int64_t atMs;        // when it aired (UTC ms)
+    uint8_t driver;
+    char url[208];
 };
 
 // Track map: the circuit outline plus where every car was, twice a second, over a 64 s window.
@@ -166,6 +177,9 @@ struct AppState {
     uint32_t sectorsVersion;     // bumped when new lap segments arrive
     volatile bool mapWanted;     // the map screen is open: fetch car locations
     volatile bool sectorsWanted; // the mini-sector screen is open: fetch lap segments
+
+    RadioClip radio[RADIO_CLIPS];   // ring buffer, slot = seq % RADIO_CLIPS
+    uint32_t radioSeq;              // seq of the newest clip
 
     // Update progress, written by the OTA code, read by the UI.
     volatile int otaPercent;     // -1 idle, 0..100 while flashing

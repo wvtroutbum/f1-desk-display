@@ -729,6 +729,8 @@ static char g_teamColour[100][7];
 static char g_acronym[100][4];
 static uint32_t g_nextSessionCheck = 0, g_nextTick = 0;
 static int g_rotate = 0;
+static time_t g_radioUpTo = 0;      // team radio fetched up to here (0 = start from the shown time)
+static uint32_t g_nextRadio = 0;
 
 static void sessionFromJson(JsonObject s, SessionInfo &out) {
     out.key = s["session_key"] | 0;
@@ -767,6 +769,7 @@ static void resetLive() {
     memset(g_positions, 0, sizeof(g_positions));
     g_positionsUpTo = 0;
     g_lap = 0; g_stops = 0; g_compound[0] = 0;
+    g_radioUpTo = 0;
     Lock l;
     app.live = LiveData();
     app.liveVersion++;
@@ -1058,6 +1061,7 @@ static void liveTick() {
         memset(g_positions, 0, sizeof(g_positions));
         g_positionsUpTo = 0;
         g_lap = 0;
+        g_radioUpTo = 0;
     }
     const bool mapOpen = app.mapWanted || app.sectorsWanted;
     mapTopUp();
@@ -1167,9 +1171,47 @@ static void liveTick() {
     }
     }
 
+    // 5) team radio every 20 s. F1 publishes a selection of clips (a handful per driver per race).
+    // In a replay we look 30 s ahead so each clip can be played the moment it aired.
+    struct NewClip { int64_t atMs; int driver; char url[208]; };
+    NewClip clips[RADIO_CLIPS];
+    int nClips = 0;
+    if (settings.radioMode && g_myNumber && (int32_t)(millis() - g_nextRadio) >= 0) {
+        g_nextRadio = millis() + 20000;
+        if (!g_radioUpTo) g_radioUpTo = T;   // nothing from before we started watching
+        time_t upTo = g_replay ? T + 30 : T;
+        if (upTo > g_radioUpTo) {
+            JsonDocument f;
+            f[0]["driver_number"] = true; f[0]["date"] = true; f[0]["recording_url"] = true;
+            String q = "/team_radio" + sk + "&date%3E" + isoUtc(g_radioUpTo) + "&date%3C=" + isoUtc(upTo);
+            if (settings.radioMode == 1) q += "&driver_number=" + String(g_myNumber);
+            doc.clear();
+            if (openf1Get(q, doc, &f) == 200) {
+                g_radioUpTo = upTo;
+                for (JsonObject c : doc.as<JsonArray>()) {
+                    const char *url = c["recording_url"] | "";
+                    if (!*url || strlen(url) >= sizeof(clips[0].url) || nClips == RADIO_CLIPS) continue;
+                    clips[nClips].atMs = isoToMs(c["date"]);
+                    clips[nClips].driver = c["driver_number"] | 0;
+                    strlcpy(clips[nClips].url, url, sizeof(clips[0].url));
+                    nClips++;
+                }
+                if (nClips) Serial.printf("[radio] %d new clip(s)\n", nClips);
+            }
+        }
+    }
+
     // Publish
     Lock l;
     LiveData &L = app.live;
+    L.shownOffsetMs = g_replay ? (int64_t)g_replayFrom * 1000 - g_replayStartedMs : ((int64_t)now - 3) * 1000 - millis();
+    for (int i = 0; i < nClips; i++) {
+        RadioClip &c = app.radio[++app.radioSeq % RADIO_CLIPS];
+        c.seq = app.radioSeq;
+        c.atMs = clips[i].atMs;
+        c.driver = clips[i].driver;
+        strlcpy(c.url, clips[i].url, sizeof(c.url));
+    }
     if (app.map) for (int n = 1; n < 100; n++) app.map->pos[n] = g_positions[n];
     L.active = true;
     L.replay = g_replay;
