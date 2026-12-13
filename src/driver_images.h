@@ -6,12 +6,10 @@
 
 enum DriverImageKind { IMG_PHOTO = 0, IMG_CAR = 1 };
 
-// Network task. code: F1's driver id, e.g. "oscpia01" (empty = no photo); team: F1's team slug,
-// e.g. "mclaren". Returns false if nothing could be fetched (try again later).
-bool driverImagesLoad(const char *code, const char *team);
-// Network task: the driver changed, so drop the pictures on screen until the new ones arrive.
-void driverImagesClear();
+// Network task. driver: car number the pictures belong to; code: F1's driver id, e.g. "oscpia01"
+// (empty = no photo); team: F1's team slug, e.g. "mclaren". Returns false if something is missing.
+bool driverImagesLoad(int driver, const char *code, const char *team);
 
 // UI. If a new picture (or "none") is waiting for this slot, hands over its pixels (ARGB8888,
-// caller frees with free()) and returns true. *px == nullptr means "show nothing".
-bool driverImageTake(DriverImageKind kind, uint8_t **px, int *w, int *h);
+// caller frees with free()) and the driver they belong to, and returns true. *px == nullptr: none.
+bool driverImageTake(DriverImageKind kind, uint8_t **px, int *w, int *h, int *driver);

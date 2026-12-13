@@ -178,6 +178,7 @@ static struct {
 // Driver photo and car picture. The pixels outlive screen rebuilds (team theme changes).
 static lv_image_dsc_t g_picDsc[2];
 static uint8_t *g_picPx[2];
+static int g_picFor[2];   // car number the pictures belong to
 
 static void showPic(int k) {
     lv_obj_t *o = S.pic[k];
@@ -194,8 +195,13 @@ static void showPic(int k) {
 // Pick up pictures the network task has finished (or a "none" when the driver changed).
 static void driverPicsTick() {
     for (int k = 0; k < 2; k++) {
-        uint8_t *px; int w, h;
-        if (!driverImageTake((DriverImageKind)k, &px, &w, &h)) continue;
+        uint8_t *px; int w, h, driver = 0;
+        bool got = driverImageTake((DriverImageKind)k, &px, &w, &h, &driver);
+        if (got && driver != settings.driverNumber) { free(px); px = nullptr; }   // for a driver no longer chosen
+        // Nothing new, and what's shown still belongs to the chosen driver: leave it.
+        if (!got && (!g_picPx[k] || g_picFor[k] == settings.driverNumber)) continue;
+        if (!got) px = nullptr;   // the driver was just changed: hide the old pictures now
+        g_picFor[k] = px ? driver : 0;
         if (S.pic[k]) lv_image_set_src(S.pic[k], nullptr);
         if (g_picPx[k]) lv_image_cache_drop(&g_picDsc[k]);
         free(g_picPx[k]);
@@ -2036,7 +2042,9 @@ void uiTick() {
     if (mapOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); mapFrame(); }
     if (sectorsOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); sectorsFrame(); }
     static uint32_t lastIndicator = 0;
-    if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); driverPicsTick(); }
+    if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); }
+    static uint32_t lastPics = 0;
+    if (millis() - lastPics > 250) { lastPics = millis(); driverPicsTick(); }
     // Race details arrived or changed while the race screen is open: redraw it.
     if (scrRace && lv_screen_active() == scrRace) {
         uint32_t rv;

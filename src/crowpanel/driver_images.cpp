@@ -17,34 +17,29 @@ static int sx(int v) { return v * SCREEN_W / 800; }
 static const int PHOTO_SIZE = 144, CAR_WIDTH = 360;
 
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-struct Slot { bool fresh; uint8_t *px; int w, h; };
+struct Slot { bool fresh; uint8_t *px; int w, h, driver; };
 static Slot slots[2];
 
-static void publish(DriverImageKind k, uint8_t *px, int w, int h) {
+static void publish(DriverImageKind k, uint8_t *px, int w, int h, int driver) {
     uint8_t *old = nullptr;
     portENTER_CRITICAL(&mux);
     if (slots[k].fresh) old = slots[k].px;   // the UI never took the previous one
-    slots[k] = {true, px, w, h};
+    slots[k] = {true, px, w, h, driver};
     portEXIT_CRITICAL(&mux);
     free(old);
 }
 
-bool driverImageTake(DriverImageKind k, uint8_t **px, int *w, int *h) {
+bool driverImageTake(DriverImageKind k, uint8_t **px, int *w, int *h, int *driver) {
     bool got = false;
     portENTER_CRITICAL(&mux);
     if (slots[k].fresh) {
-        *px = slots[k].px; *w = slots[k].w; *h = slots[k].h;
+        *px = slots[k].px; *w = slots[k].w; *h = slots[k].h; *driver = slots[k].driver;
         slots[k].fresh = false;
         slots[k].px = nullptr;
         got = true;
     }
     portEXIT_CRITICAL(&mux);
     return got;
-}
-
-void driverImagesClear() {
-    publish(IMG_PHOTO, nullptr, 0, 0);
-    publish(IMG_CAR, nullptr, 0, 0);
 }
 
 // Download a small file into a PSRAM buffer. Returns its length (0 on failure).
@@ -120,7 +115,7 @@ static int thisYear() {
     return t.tm_year + 1900;
 }
 
-bool driverImagesLoad(const char *code, const char *team) {
+bool driverImagesLoad(int driver, const char *code, const char *team) {
     const String base = "https://media.formula1.com/image/upload/";
     bool photoOk = !code[0], carOk = false;   // no F1 id for this driver: no photo to get
     // Early in a new year F1 may not have published the new season's pictures yet: try last year's.
@@ -131,12 +126,12 @@ bool driverImagesLoad(const char *code, const char *team) {
             int s = sx(PHOTO_SIZE);
             uint8_t *px = fetchPng(base + "f_png,c_fill,g_north,w_" + s + ",h_" + s + "/q_auto/common/f1/" + y + "/" +
                                    team + "/" + code + "/" + y + team + code + "right.webp", &w, &h);
-            if (px) { publish(IMG_PHOTO, px, w, h); photoOk = true; }
+            if (px) { publish(IMG_PHOTO, px, w, h, driver); photoOk = true; }
         }
         if (!carOk) {
             uint8_t *px = fetchPng(base + "f_png,c_fit,w_" + sx(CAR_WIDTH) + "/q_auto/common/f1/" + y + "/" + team + "/" +
                                    y + team + "carright.webp", &w, &h);
-            if (px) { publish(IMG_CAR, px, w, h); carOk = true; }
+            if (px) { publish(IMG_CAR, px, w, h, driver); carOk = true; }
         }
     }
     Serial.printf("[images] %s / %s: photo %s, car %s\n", code[0] ? code : "-", team, photoOk ? "ok" : "missing",
