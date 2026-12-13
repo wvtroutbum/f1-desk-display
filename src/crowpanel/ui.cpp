@@ -4,6 +4,7 @@
 #include "app_state.h"
 #include "settings.h"
 #include "radio_audio.h"
+#include "driver_images.h"
 #include "teams.h"
 #include "circuits.h"
 #include "ota.h"
@@ -170,8 +171,49 @@ static struct {
     int newsShown;
     uint32_t newsSeen;
     lv_obj_t *nextName, *hint;
+    lv_obj_t *pic[2];   // driver photo, car (IMG_PHOTO, IMG_CAR)
     TeamTheme theme;
 } S;
+
+// Driver photo and car picture. The pixels outlive screen rebuilds (team theme changes).
+static lv_image_dsc_t g_picDsc[2];
+static uint8_t *g_picPx[2];
+
+static void showPic(int k) {
+    lv_obj_t *o = S.pic[k];
+    if (!o) return;
+    if (g_picPx[k]) {
+        lv_image_set_src(o, &g_picDsc[k]);
+        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_image_set_src(o, nullptr);
+        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// Pick up pictures the network task has finished (or a "none" when the driver changed).
+static void driverPicsTick() {
+    for (int k = 0; k < 2; k++) {
+        uint8_t *px; int w, h;
+        if (!driverImageTake((DriverImageKind)k, &px, &w, &h)) continue;
+        if (S.pic[k]) lv_image_set_src(S.pic[k], nullptr);
+        if (g_picPx[k]) lv_image_cache_drop(&g_picDsc[k]);
+        free(g_picPx[k]);
+        g_picPx[k] = px;
+        if (px) {
+            lv_image_dsc_t &d = g_picDsc[k];
+            memset(&d, 0, sizeof(d));
+            d.header.magic = LV_IMAGE_HEADER_MAGIC;
+            d.header.cf = LV_COLOR_FORMAT_ARGB8888;
+            d.header.w = w;
+            d.header.h = h;
+            d.header.stride = w * 4;
+            d.data_size = (uint32_t)w * h * 4;
+            d.data = px;
+        }
+        showPic(k);
+    }
+}
 
 static void statusEvent(lv_event_t *e) {
     lv_event_code_t c = lv_event_get_code(e);
@@ -202,6 +244,15 @@ static void buildStatus(const TeamTheme &t) {
     // Left: driver panel
     lv_obj_t *p = box(s, 0, 0, 420, 480, t.panel);
     if (!t.solidPanel) box(s, 414, 0, 6, 480, t.accent);
+    // Driver photo beside the number, car between the team name and the stat cards (behind the text).
+    S.pic[IMG_PHOTO] = lv_image_create(p);
+    lv_obj_set_pos(S.pic[IMG_PHOTO], SX(252), SY(48));
+    S.pic[IMG_CAR] = lv_image_create(p);
+    lv_obj_set_pos(S.pic[IMG_CAR], SX(30), SY(270));
+    for (int k = 0; k < 2; k++) {
+        lv_obj_remove_flag(S.pic[k], LV_OBJ_FLAG_CLICKABLE);
+        showPic(k);
+    }
     uint32_t ownerColor = t.solidPanel ? t.panelText : t.highlight;
     S.owner = text(p, &F_SMALL, ownerColor, 28, 28, "MY DRIVER");
     spaced(S.owner);
@@ -1985,7 +2036,7 @@ void uiTick() {
     if (mapOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); mapFrame(); }
     if (sectorsOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); sectorsFrame(); }
     static uint32_t lastIndicator = 0;
-    if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); }
+    if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); driverPicsTick(); }
     // Race details arrived or changed while the race screen is open: redraw it.
     if (scrRace && lv_screen_active() == scrRace) {
         uint32_t rv;
