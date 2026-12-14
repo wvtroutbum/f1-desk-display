@@ -72,6 +72,8 @@ namespace lgfx
     bool init(void) override;
     void release(void) override;
     bool waitVSync(uint32_t timeout_ms = 50);
+    // Re-align the panel's DMA with the frame at the next VSYNC (see Bus_RGB.cpp).
+    void resync(void);
     void beginTransaction(void) override {}
     void endTransaction(void) override {}
     void wait(void) override {}

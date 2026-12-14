@@ -54,9 +54,11 @@ namespace lgfx
     panel_config.bits_per_pixel = 16;
     panel_config.num_fbs = 2;
     // Bounce buffers (internal RAM, refilled from PSRAM by an interrupt): without them the panel
-    // drifts sideways under load. 20 lines each gives the refill more slack (40 left too little internal RAM for HTTPS); when it ran late
-    // with 10 lines, rows from 20 lines up showed through as dashes under text.
-    panel_config.bounce_buffer_size_px = _cfg.panel->width() * 20;
+    // drifts sideways under load. When a refill runs late, the start of the next rows shows what
+    // was there one buffer earlier: short flickering dashes at the left, under text. 10 lines did
+    // that often, 20 now and then (Dec 2026); 40 lines doubles the slack to ~2.9 ms. Affordable
+    // since TLS and LVGL's own memory moved to PSRAM (tls_psram.cpp, lv_mem_psram.c).
+    panel_config.bounce_buffer_size_px = _cfg.panel->width() * 40;
     panel_config.dma_burst_size = 64;
     panel_config.hsync_gpio_num = _cfg.pin_hsync;
     panel_config.vsync_gpio_num = _cfg.pin_vsync;
@@ -119,6 +121,15 @@ namespace lgfx
       taskYIELD();
     }
     return true;
+  }
+
+  // If a bounce-buffer refill runs late, the driver can lose its place in the frame: the picture
+  // then sits shifted by one bounce buffer (top rows wrapped to the bottom) until a reboot.
+  // esp_lcd_rgb_panel_restart() restarts the transfer from the top at the next VSYNC; calling it
+  // regularly undoes any slip within a second.
+  void Bus_RGB::resync(void)
+  {
+    if (_panel_handle) { esp_lcd_rgb_panel_restart(_panel_handle); }
   }
 
   bool Bus_RGB::waitVSync(uint32_t timeout_ms)

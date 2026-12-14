@@ -115,6 +115,8 @@ void loop() {
     }
 
     bootInfoTick();
+    static uint32_t resyncAt = 0;
+    if (millis() - resyncAt >= 1000) { resyncAt = millis(); boardDisplayResync(); }
     static uint32_t memLogAt = 0;
     if (millis() - memLogAt > 300000) { memLogAt = millis(); logMemory(); }
     uiTick();
