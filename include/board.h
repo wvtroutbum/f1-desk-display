@@ -20,4 +20,5 @@ uint8_t *boardFrameBuffer(int index);     // two full-screen RGB565 buffers for 
 void boardPresent(uint8_t *fb);           // show this buffer; returns once the other may be drawn
 bool boardTouch(int16_t &x, int16_t &y);  // true while pressed, with screen coordinates
 void boardBacklight(uint8_t percent);
+void boardDisplayResync();              // 7": re-align the RGB panel if it has slipped (no-op on the 9")
 void boardBeforeWifi();                   // board-specific Wi-Fi setup before WiFi.mode()

@@ -208,6 +208,8 @@ bool boardTouch(int16_t &x, int16_t &y) {
 // ---- backlight, Wi-Fi
 void boardBacklight(uint8_t percent) { ledcWrite(BL_PWM, percent * 1023 / 100); }
 
+void boardDisplayResync() {}   // MIPI-DSI panel: nothing to re-align
+
 void boardInit() {
     displayInit();
     touchInit();

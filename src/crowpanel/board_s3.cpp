@@ -25,6 +25,8 @@ uint8_t *boardFrameBuffer(int index) { return (uint8_t *)lcd.bus.getFrameBuffer(
 
 void boardPresent(uint8_t *fb) { lcd.bus.presentFrameBuffer(fb); }
 
+void boardDisplayResync() { lcd.bus.resync(); }
+
 bool boardTouch(int16_t &x, int16_t &y) {
     if (!touch_touched()) return false;
     x = touch_last_x;
