@@ -8,6 +8,7 @@
 #include "circuits.h"
 #include "peers.h"
 #include "driver_images.h"
+#include "engines.h"
 #include <WiFi.h>
 #include <algorithm>
 
@@ -1257,6 +1258,21 @@ const char *liveTeamColour(int n) { return (n > 0 && n < 100) ? g_teamColour[n] 
 
 // Boards without the driver page pictures (the T-Display test board) get these do-nothing versions.
 __attribute__((weak)) bool driverImagesLoad(int, const char *, const char *) { return true; }
+__attribute__((weak)) bool engineImageLoad(int, const char *) { return true; }
+
+// The picture for the engine screen: which engine depends only on the driver's team.
+static bool fetchEngineImage() {
+    const int driver = settings.driverNumber;
+    char team[24] = "";
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(driver);
+        if (d) copyStr(team, sizeof(team), d->teamId);
+    }
+    if (!team[0]) return false;
+    const EngineInfo *e = engineFor(team);
+    return !e || engineImageLoad(driver, e->image);
+}
 
 // F1's image server names pictures by its own driver id ("oscpia01") and team slug ("mclaren").
 // OpenF1's driver list has both: the id inside headshot_url, the slug from team_name.
@@ -1296,7 +1312,7 @@ static bool fetchDriverImages() {
 }
 
 static void netTask(void *) {
-    uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0, nextImages = 0;
+    uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0, nextImages = 0, nextEngine = 0;
     int imagesFor = 0;   // driver whose pictures are on screen
     bool lastReplaySetting = settings.replayMode;
     int lastDriver = settings.driverNumber;
@@ -1319,11 +1335,13 @@ static void netTask(void *) {
         // Driver pictures come first after a driver change, so they don't wait for results and news.
         if (settings.driverNumber != imagesFor) {
             imagesFor = settings.driverNumber;
-            nextImages = 0;
+            nextImages = nextEngine = 0;
         }
         // Once per driver; if anything is missing (no driver list yet, F1 lacks a picture), retry in 5 min.
         if (imagesFor && nextImages != UINT32_MAX && (int32_t)(millis() - nextImages) >= 0)
             nextImages = fetchDriverImages() ? UINT32_MAX : millis() + 5 * 60000UL;
+        if (imagesFor && nextEngine != UINT32_MAX && (int32_t)(millis() - nextEngine) >= 0)
+            nextEngine = fetchEngineImage() ? UINT32_MAX : millis() + 5 * 60000UL;
         if ((int32_t)(ms - nextResult) >= 0) nextResult = ms + (fetchLastRace() ? 10 : 1) * 60000UL;
         if ((int32_t)(ms - nextSchedule) >= 0) nextSchedule = ms + (fetchSchedule() ? 60 : 2) * 60000UL;
         if ((int32_t)(ms - nextNews) >= 0) nextNews = ms + (fetchNews() ? 15 : 2) * 60000UL;

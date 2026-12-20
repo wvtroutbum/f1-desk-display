@@ -50,6 +50,7 @@ and a redraw in `ui.cpp` when the version changes.
 | OpenF1 (`api.openf1.org`) | Live timing: positions, gaps, tyres, car data, race control | `checkSession`, `liveTick` |
 | OpenF1 car locations | The track map: circuit outline (one car's clean lap) and where every car is | `fetchOutline`, `mapTopUp` |
 | OpenF1 laps (segments) | Mini-sectors: each segment's colour and the sector times, per car per lap | `sectorsTopUp` |
+| This repo (`assets/engines`) | Engine pictures | `engineImageLoad` |
 | GitHub Releases | New firmware | `src/ota.cpp` |
 
 Every request is HTTPS and checks the server's certificate (`src/net.cpp`). JSON is parsed with
@@ -86,6 +87,7 @@ and any "too many requests" answer pauses that display for 20 s.
 | `src/ota.cpp` | Over-the-air updates from GitHub Releases. |
 | `src/settings.cpp` | Saved settings (driver, name, time zone, units…) in flash. Survives updates. |
 | `src/teams.h` | Team colour themes. A good place for a first change. |
+| `src/engines.h` | Which engine each team races, for the engine screen. Update it each season. |
 | `src/circuits.h` | Track facts (length, laps, turns, lap record) for the race details screen. |
 | `src/timeutil.h` | Date and time helpers. |
 | `src/bootinfo.cpp` | Remembers why the display last restarted (crash, power, update). |
