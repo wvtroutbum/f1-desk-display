@@ -58,6 +58,18 @@ static size_t download(const char *url, uint8_t *buf) {
     return got;
 }
 
+// The amplifier's power-up surge plus a loud first note can dip a weak USB supply enough to
+// restart the board (seen on a hub port and a laptop port). So: start I2S first, switch the
+// amplifier on, feed it silence while it settles, and only then fade the sound in.
+static const int AMP_SETTLE_MS = 200;
+static const int FADE_IN_MS = 250;
+
+static void ampOn(int rate) {
+    digitalWrite(PIN_AMP_POWER, LOW);
+    int16_t zero[256 * 2] = {0};
+    for (int done = 0; done < rate * AMP_SETTLE_MS / 1000; done += 256) i2s.write((const uint8_t *)zero, sizeof(zero));
+}
+
 static void play(uint8_t *data, size_t len, int volume) {
     HMP3Decoder dec = MP3InitDecoder();
     int16_t *pcm = (int16_t *)heap_caps_malloc(MAX_NCHAN * MAX_NGRAN * MAX_NSAMP * 2, MALLOC_CAP_INTERNAL);
@@ -73,7 +85,8 @@ static void play(uint8_t *data, size_t len, int volume) {
     unsigned char *p = data;
     int left = (int)len;
     int rate = 0, frames = 0;
-    digitalWrite(PIN_AMP_POWER, LOW);
+    bool ampIsOn = false;
+    long played = 0, fade = 0;   // samples since the start, and the fade-in length in samples
     while (left > 0 && !stopRequested) {
         int off = MP3FindSyncWord(p, left);
         if (off < 0) break;
@@ -92,14 +105,16 @@ static void play(uint8_t *data, size_t len, int volume) {
                 rate = 0;
                 break;
             }
+            if (!ampIsOn) { ampOn(rate); ampIsOn = true; fade = (long)rate * FADE_IN_MS / 1000; }
         }
         int n = fi.outputSamps / fi.nChans;   // samples per channel
         const int gain = liveGain;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i++, played++) {
+            int g = played < fade ? (int)((long long)gain * played / fade) : gain;
             int l = fi.nChans == 2 ? pcm[2 * i] : pcm[i];
             int r = fi.nChans == 2 ? pcm[2 * i + 1] : pcm[i];
-            out[2 * i] = (int16_t)(l * gain / 4096);
-            out[2 * i + 1] = (int16_t)(r * gain / 4096);
+            out[2 * i] = (int16_t)(l * g / 4096);
+            out[2 * i + 1] = (int16_t)(r * g / 4096);
         }
         i2s.write((const uint8_t *)out, n * 4);
         frames++;
@@ -122,7 +137,7 @@ static void chime(int volume) {
     liveGain = gainFor(volume);
     i2s.setPins(PIN_BCLK, PIN_WS, PIN_DOUT);
     if (!i2s.begin(I2S_MODE_STD, RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) return;
-    digitalWrite(PIN_AMP_POWER, LOW);
+    ampOn(RATE);
     int16_t buf[256 * 2];
     const struct { float hz; int ms; } notes[] = {{880, 220}, {1318.5f, 380}};
     for (auto &nt : notes) {
@@ -131,7 +146,7 @@ static void chime(int volume) {
         for (int done = 0; done < total && !stopRequested;) {
             int n = min(256, total - done);
             for (int i = 0; i < n; i++, done++) {
-                float env = expf(-4.0f * done / total) * min(1.0f, done / 240.0f);   // soft attack, decay
+                float env = expf(-4.0f * done / total) * min(1.0f, done / 960.0f);   // 20 ms attack, decay
                 int v = (int)(sinf(phase) * 20000 * env) * liveGain / 4096;
                 phase += step;
                 buf[2 * i] = buf[2 * i + 1] = (int16_t)v;
