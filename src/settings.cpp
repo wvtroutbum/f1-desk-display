@@ -33,6 +33,7 @@ void settingsLoad() {
     prefs.getString("of1p", settings.openf1Pass, sizeof(settings.openf1Pass));
     settings.radioMode = constrain(prefs.getInt("radio", 1), 0, 2);
     settings.radioVolume = constrain(prefs.getInt("radiovol", 40), 0, 100);
+    prefs.getString("cards", settings.cardsSheet, sizeof(settings.cardsSheet));
     prefs.end();
     if (settings.tzIndex < 0 || settings.tzIndex >= TIMEZONE_COUNT) settings.tzIndex = 0;
     settings.brightness = constrain(settings.brightness, 10, 100);
@@ -51,6 +52,7 @@ void settingsSave() {
     prefs.putString("of1p", settings.openf1Pass);
     prefs.putInt("radio", settings.radioMode);
     prefs.putInt("radiovol", settings.radioVolume);
+    prefs.putString("cards", settings.cardsSheet);
     prefs.end();
 }
 

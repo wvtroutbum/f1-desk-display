@@ -15,6 +15,7 @@ touch, V3.0 board), with a 9" version for the **CrowPanel Advance 9.0" ESP32-P4*
 | Status | Car number, name, team; last race result; championship position and points; Headlines about your driver and team (scroll, tap one for the story and a QR code); next race | Default |
 | Race details | Track facts, the weekend schedule in your time zone, your driver's history at the track | Tap Next Race |
 | Engine | The power unit in your driver's car: picture, maker, which teams race it, power split and key figures | Tap the car, or Engine |
+| Cards | Each collector's Topps F1 cards from the family's Google Sheet: count, paid, worth now, most valuable first | Tap the Cards bar (after adding the sheet in Settings) |
 | Live | Position, gap, tyre and stops, speed and gear, throttle/brake, top-3 timing, race-control messages | Opens on its own when a race starts; tap the status screen while one is running |
 | Track map | Every car moving around the circuit, with the running order | Live screen → Map |
 | Mini-sectors | Every driver's lap as a strip of timing segments that light up yellow, green (personal best) or purple (fastest) as they pass | Live screen → Sectors |

@@ -15,6 +15,7 @@ struct Settings {
     char openf1User[64] = "";     // optional paid OpenF1 account for real-time data
     char openf1Pass[64] = "";
     int  radioMode = 1;           // team radio: 0 off, 1 my driver only, 2 every driver
+    char cardsSheet[48] = "";     // Google Sheet id of the family's card collections ("" = no Cards screen)
     int  radioVolume = 40;        // 0..100 % (displays with a speaker); modest so a new board is gentle on a weak charger
 };
 
