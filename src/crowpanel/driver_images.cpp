@@ -18,7 +18,7 @@ static const int PHOTO_SIZE = 144, CAR_WIDTH = 360;
 
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 struct Slot { bool fresh; uint8_t *px; int w, h, driver; };
-static Slot slots[2];
+static Slot slots[IMG_COUNT];
 
 static void publish(DriverImageKind k, uint8_t *px, int w, int h, int driver) {
     uint8_t *old = nullptr;
@@ -113,6 +113,15 @@ static int thisYear() {
     struct tm t;
     gmtime_r(&now, &t);
     return t.tm_year + 1900;
+}
+
+bool engineImageLoad(int driver, const char *image) {
+    int w, h;
+    uint8_t *px = fetchPng(String("https://raw.githubusercontent.com/" GITHUB_REPO "/main/assets/engines/") + image +
+                           (UI_LARGE ? "-9in.png" : "-7in.png"), &w, &h);
+    if (px) publish(IMG_ENGINE, px, w, h, driver);
+    Serial.printf("[images] engine %s: %s\n", image, px ? "ok" : "missing");
+    return px != nullptr;
 }
 
 bool driverImagesLoad(int driver, const char *code, const char *team) {

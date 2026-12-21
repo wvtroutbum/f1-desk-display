@@ -6,6 +6,7 @@
 #include "radio_audio.h"
 #include "driver_images.h"
 #include "teams.h"
+#include "engines.h"
 #include "circuits.h"
 #include "ota.h"
 #include "board.h"
@@ -153,6 +154,7 @@ static void openSettings();
 static void openRace();
 static void openLive();
 static void openStory(int index);
+static void engineEvent(lv_event_t *e);
 static void openMap(lv_event_t *e);
 static void updateMapHeader();
 static void openSectors(lv_event_t *e);
@@ -171,14 +173,14 @@ static struct {
     int newsShown;
     uint32_t newsSeen;
     lv_obj_t *nextName, *hint;
-    lv_obj_t *pic[2];   // driver photo, car (IMG_PHOTO, IMG_CAR)
+    lv_obj_t *pic[IMG_COUNT];   // driver photo, car, and the engine screen's picture
     TeamTheme theme;
 } S;
 
-// Driver photo and car picture. The pixels outlive screen rebuilds (team theme changes).
-static lv_image_dsc_t g_picDsc[2];
-static uint8_t *g_picPx[2];
-static int g_picFor[2];   // car number the pictures belong to
+// Driver photo, car and engine pictures. The pixels outlive screen rebuilds (team theme changes).
+static lv_image_dsc_t g_picDsc[IMG_COUNT];
+static uint8_t *g_picPx[IMG_COUNT];
+static int g_picFor[IMG_COUNT];   // car number the pictures belong to
 
 static void showPic(int k) {
     lv_obj_t *o = S.pic[k];
@@ -194,7 +196,7 @@ static void showPic(int k) {
 
 // Pick up pictures the network task has finished (or a "none" when the driver changed).
 static void driverPicsTick() {
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < IMG_COUNT; k++) {
         uint8_t *px; int w, h, driver = 0;
         bool got = driverImageTake((DriverImageKind)k, &px, &w, &h, &driver);
         if (got && driver != settings.driverNumber) { free(px); px = nullptr; }   // for a driver no longer chosen
@@ -271,7 +273,25 @@ static void buildStatus(const TeamTheme &t) {
 
     S.number = text(p, &F_NUMBER, t.solidPanel ? t.panelText : t.accent, 22, 44, "");
     S.name = text(p, &F_TITLE, t.panelText, 28, 196, "Loading…", 370);
-    S.team = text(p, &F_BODY, t.solidPanel ? t.panelText : t.muted, 28, 240, "", 370);
+    S.team = text(p, &F_BODY, t.solidPanel ? t.panelText : t.muted, 28, 240, "", 262);
+    oneLine(S.team);
+    // Engine details: tap the car or the button above it.
+    if (engineFor(t.id)) {
+        lv_obj_t *zone = box(p, 30, 266, 362, 82, t.panel);
+        lv_obj_set_style_bg_opa(zone, LV_OPA_TRANSP, 0);
+        lv_obj_t *eb = box(p, 300, 238, 92, 26, t.solidPanel ? 0x111111 : t.card, 13);
+        if (!t.solidPanel) {
+            lv_obj_set_style_border_width(eb, 1, 0);
+            lv_obj_set_style_border_color(eb, lv_color_hex(t.muted), 0);
+        }
+        lv_obj_center(text(eb, &F_SMALL, 0xFFFFFF, 0, 0, "Engine " LV_SYMBOL_RIGHT));
+        lv_obj_set_ext_click_area(eb, SY(8));
+        for (lv_obj_t *o : {zone, eb}) {
+            lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(o, engineEvent, LV_EVENT_SHORT_CLICKED, nullptr);
+            lv_obj_add_event_cb(o, engineEvent, LV_EVENT_LONG_PRESSED, nullptr);
+        }
+    }
 
     statCard(p, 28, 352, t, "LAST RACE", &S.c1Val, &S.c1Sub);
     statCard(p, 216, 352, t, "CHAMPIONSHIP", &S.c2Val, &S.c2Sub);
@@ -534,6 +554,80 @@ static void openStory(int index) {
     scrStory = s;
     lv_screen_load(s);
     if (old) lv_obj_delete(old);
+}
+
+// ---------------------------------------------------------------- engine screen
+
+static lv_obj_t *scrEngine;
+
+static void onEngineBack(lv_event_t *) { uiShowStatus(); }
+
+static lv_obj_t *specTile(lv_obj_t *parent, int x, int y, const char *label, const char *value) {
+    lv_obj_t *c = box(parent, x, y, 170, 58, 0x1C1C1C, 10);
+    spaced(text(c, &F_SMALL, 0x8A8A8A, 12, 7, label), 1);
+    text(c, &F_LARGE, 0xFFFFFF, 12, 25, value, 152);
+    return c;
+}
+
+// The engine in the chosen driver's car: picture, maker, who else races it, and the 2026 limits.
+static void openEngine(const EngineInfo *e, const char *lastName) {
+    const TeamTheme &t = S.theme;
+    char buf[64];
+    lv_obj_t *s = newScreen(0x111111);
+    lv_obj_add_event_cb(s, onEngineBack, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_t *hdr = box(s, 0, 0, 800, 64, 0x1C1C1C);
+    box(s, 0, 64, 800, 3, t.accent);
+    button(hdr, 16, 8, 48, 48, LV_SYMBOL_LEFT, 0x2A2A2A, 0xFFFFFF, onEngineBack, nullptr, &F_ICON);
+    snprintf(buf, sizeof(buf), "%s'S ENGINE · %d", lastName, ENGINE_SEASON);
+    spaced(oneLine(text(hdr, &F_SMALL, t.highlight, 80, 24, buf, 680)));
+
+    // ---- left: the engine
+    oneLine(text(s, &F_HEAD, 0xFFFFFF, 24, 76, e->name, 372));
+    text(s, &F_BODY, 0xD8D8D8, 24, 114, e->built, 372);
+    lv_obj_t *frame = box(s, 24, 144, 372, 220, 0x1C1C1C);
+    lv_obj_center(text(frame, &F_BODY, 0x8A8A8A, 0, 0, "Loading picture…"));
+    S.pic[IMG_ENGINE] = lv_image_create(frame);   // covers the text once it has arrived
+    lv_obj_remove_flag(S.pic[IMG_ENGINE], LV_OBJ_FLAG_CLICKABLE);
+    showPic(IMG_ENGINE);
+    text(s, &F_SMALL, 0x8A8A8A, 24, 370, e->caption, 372);
+    spaced(text(s, &F_SMALL, t.highlight, 24, 418, "RACED BY"), 1);
+    oneLine(text(s, &F_BODY, 0xFFFFFF, 24, 436, e->usedBy, 372));
+
+    box(s, 408, 84, 1, 380, 0x2A2A2A);
+
+    // ---- right: power split, then the figures
+    spaced(text(s, &F_SMALL, t.highlight, 424, 80, "COMBINED POWER"));
+    text(s, &F_TITLE, 0xFFFFFF, 424, 94, "About 1,000 hp");
+    box(s, 424, 142, 186, 12, t.highlight, 3);          // 400 of 750 kW
+    box(s, 613, 142, 163, 12, 0x2F7DE0, 3);             // 350 of 750 kW
+    text(s, &F_SMALL, 0xD8D8D8, 424, 158, "Petrol engine ~536 hp");
+    text(s, &F_SMALL, 0xD8D8D8, 613, 158, "Electric 469 hp");
+
+    static const struct { const char *label, *value; } SPECS[] = {
+        {"LAYOUT", "1.6 L V6 turbo"},   {"MAX REVS", "15,000 rpm"},
+        {"BORE × STROKE", "80 × 53 mm"}, {"COMPRESSION", "16:1 max"},
+        {"TURBO SPEED", "150,000 rpm"}, {"ENGINE WEIGHT", "130 kg min"},
+        {"BATTERY", "4 MJ usable"},     {"RECHARGE PER LAP", "Up to 8.5 MJ"},
+    };
+    for (int i = 0; i < 8; i++) specTile(s, 424 + (i % 2) * 182, 180 + (i / 2) * 63, SPECS[i].label, SPECS[i].value);
+    text(s, &F_SMALL, 0x8A8A8A, 424, 434, "FIA limits for every team. Makers keep their own\nexact figures secret. Fuel is 100% sustainable.", 356);
+
+    lv_obj_t *old = scrEngine;
+    scrEngine = s;
+    lv_screen_load(s);
+    if (old) lv_obj_delete(old);
+}
+
+static void engineEvent(lv_event_t *e) {
+    if (lv_event_get_code(e) == LV_EVENT_LONG_PRESSED) { openSettings(); return; }
+    char last[32] = "";
+    const EngineInfo *eng = nullptr;
+    {
+        Lock l;
+        const DriverEntry *d = findDriver(settings.driverNumber);
+        if (d) { strlcpy(last, d->last, sizeof(last)); eng = engineFor(d->teamId); }
+    }
+    if (eng) openEngine(eng, upper(last).c_str());
 }
 
 // ---------------------------------------------------------------- race details screen
@@ -2053,7 +2147,8 @@ void uiTick() {
     }
     // After a minute without a touch: close an open story, and scroll the headlines back to the top.
     if (lv_display_get_inactive_time(nullptr) > 60000) {
-        if ((scrStory && lv_screen_active() == scrStory) || (scrRace && lv_screen_active() == scrRace)) uiShowStatus();
+        if ((scrStory && lv_screen_active() == scrStory) || (scrRace && lv_screen_active() == scrRace) ||
+            (scrEngine && lv_screen_active() == scrEngine)) uiShowStatus();
         else if (lv_screen_active() == scrStatus && lv_obj_get_scroll_y(S.newsList) > 0)
             lv_obj_scroll_to_y(S.newsList, 0, LV_ANIM_ON);
     }
