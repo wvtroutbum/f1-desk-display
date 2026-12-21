@@ -32,7 +32,7 @@ void settingsLoad() {
     prefs.getString("of1u", settings.openf1User, sizeof(settings.openf1User));
     prefs.getString("of1p", settings.openf1Pass, sizeof(settings.openf1Pass));
     settings.radioMode = constrain(prefs.getInt("radio", 1), 0, 2);
-    settings.radioVolume = constrain(prefs.getInt("radiovol", 60), 0, 100);
+    settings.radioVolume = constrain(prefs.getInt("radiovol", 40), 0, 100);
     prefs.end();
     if (settings.tzIndex < 0 || settings.tzIndex >= TIMEZONE_COUNT) settings.tzIndex = 0;
     settings.brightness = constrain(settings.brightness, 10, 100);
