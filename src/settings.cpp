@@ -35,6 +35,13 @@ void settingsLoad() {
     settings.radioVolume = constrain(prefs.getInt("radiovol", 40), 0, 100);
     prefs.getString("cards", settings.cardsSheet, sizeof(settings.cardsSheet));
     prefs.end();
+#ifdef CARDS_SHEET_SEED
+    // A one-off local build can pass the sheet id so nobody types it on the
+    // touchscreen. The id itself never goes in the repo.
+    if (!settings.cardsSheet[0]) {
+        strlcpy(settings.cardsSheet, CARDS_SHEET_SEED, sizeof(settings.cardsSheet));
+    }
+#endif
     if (settings.tzIndex < 0 || settings.tzIndex >= TIMEZONE_COUNT) settings.tzIndex = 0;
     settings.brightness = constrain(settings.brightness, 10, 100);
 }
