@@ -15,6 +15,7 @@
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
+#include <nvs_flash.h>
 #include <functional>
 #include <vector>
 #include <algorithm>
@@ -2139,6 +2140,25 @@ static lv_obj_t *rightButton(lv_obj_t *row, const char *label, lv_event_cb_t cb,
     return b;
 }
 
+// Reset to new: wipes every setting and the saved Wi-Fi, then restarts into first-time setup.
+// Two taps, so a stray touch can't do it.
+static uint32_t resetArmedAt;
+static void onFactoryReset(lv_event_t *e) {
+    lv_obj_t *b = (lv_obj_t *)lv_event_get_target(e);
+    if (!resetArmedAt || millis() - resetArmedAt > 5000) {
+        resetArmedAt = millis();
+        lv_label_set_text(lv_obj_get_child(b, 0), "Tap again");
+        lv_obj_set_style_bg_color(b, lv_color_hex(0xB00020), 0);
+        return;
+    }
+    Serial.println("[reset] wiping settings and Wi-Fi, restarting as new");
+    WiFi.disconnect(true, true);   // also clears the network the Wi-Fi chip remembers
+    esp_wifi_restore();
+    delay(300);
+    nvs_flash_erase();
+    esp_restart();
+}
+
 static void openSettings() {
     lv_obj_t *s = newScreen(0x111111);
     lv_obj_t *hdr = box(s, 0, 0, 800, 64, 0x1C1C1C);
@@ -2236,6 +2256,10 @@ static void openSettings() {
     // Why the display last restarted: crash, freeze, power dip or plain power-on.
     r = settingsRow("Last restart");
     text(r, &F_SMALL, bootUnexpected(bootLast().reason) ? 0xFFB020 : 0xA8A8A8, 0, 30, bootSummary().c_str(), 736);
+
+    resetArmedAt = 0;
+    r = settingsRow("Reset to new", "Erases every setting and the Wi-Fi, then starts first-time setup");
+    rightButton(r, "Reset", onFactoryReset);
 
     lv_obj_t *old = scrSettings;
     scrSettings = s;
