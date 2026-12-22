@@ -1,5 +1,6 @@
 #include "settings.h"
 #include <Preferences.h>
+#include <nvs.h>
 #include <time.h>
 
 Settings settings;
@@ -88,6 +89,11 @@ void wifiRemember(const char *ssid, const char *pass) {
 }
 
 bool wifiRecall(String &ssid, String &pass) {
+    // A new or wiped board has no "f1wifi" yet. Check quietly first: this runs often before
+    // Wi-Fi is set up, and Preferences logs an error every time it can't open the namespace.
+    nvs_handle_t h;
+    if (nvs_open("f1wifi", NVS_READONLY, &h) != ESP_OK) return false;
+    nvs_close(h);
     Preferences p;
     if (!p.begin("f1wifi", true)) return false;
     ssid = p.getString("ssid", "");
