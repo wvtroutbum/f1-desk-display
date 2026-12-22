@@ -187,6 +187,7 @@ struct AppState {
     uint32_t otaVersion;
 
     volatile bool refreshRequested;   // settings changed: refetch everything now
+    volatile bool cardsRequested;     // the Cards screen wants a fresh copy of the sheet
     volatile bool updateCheckRequested;
 };
 

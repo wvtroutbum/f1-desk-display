@@ -7,12 +7,15 @@
 #include "driver_images.h"
 #include "teams.h"
 #include "engines.h"
+#include "cards.h"
 #include "circuits.h"
 #include "ota.h"
 #include "board.h"
 #include "bootinfo.h"
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_wifi.h>
+#include <nvs_flash.h>
 #include <functional>
 #include <vector>
 #include <algorithm>
@@ -155,6 +158,8 @@ static void openRace();
 static void openLive();
 static void openStory(int index);
 static void engineEvent(lv_event_t *e);
+static void openCards();
+static void updateCardsBar();
 static void openMap(lv_event_t *e);
 static void updateMapHeader();
 static void openSectors(lv_event_t *e);
@@ -173,6 +178,7 @@ static struct {
     int newsShown;
     uint32_t newsSeen;
     lv_obj_t *nextName, *hint;
+    lv_obj_t *cardsBar, *cardsLbl;   // card collection bar (hidden when no sheet is set)
     lv_obj_t *pic[IMG_COUNT];   // driver photo, car, and the engine screen's picture
     TeamTheme theme;
 } S;
@@ -331,6 +337,17 @@ static void buildStatus(const TeamTheme &t) {
     S.newsShown = 0;
     S.newsSeen = UINT32_MAX;   // fill the rows on the next update
 
+    // Card collection bar: tap for the Cards screen. Shown once a card sheet is set in Settings.
+    S.cardsBar = box(s, 444, 352, 332, 44, t.card, 10);
+    lv_obj_add_flag(S.cardsBar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(S.cardsBar, lv_color_mix(lv_color_hex(0xFFFFFF), lv_color_hex(t.card), LV_OPA_10), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(S.cardsBar, [](lv_event_t *) { openCards(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_add_event_cb(S.cardsBar, [](lv_event_t *) { openSettings(); }, LV_EVENT_LONG_PRESSED, nullptr);
+    spaced(text(S.cardsBar, &F_SMALL, t.muted, 14, 14, "CARDS"));
+    S.cardsLbl = oneLine(text(S.cardsBar, &F_BODY, 0xFFFFFF, 84, 10, "", 216));
+    text(S.cardsBar, &F_ICON, t.muted, 306, 8, LV_SYMBOL_RIGHT);
+    updateCardsBar();
+
     // Next race card: tap for the race details screen.
     lv_obj_t *nb = box(s, 444, 404, 332, 56, t.card, 10);
     lv_obj_add_flag(nb, LV_OBJ_FLAG_CLICKABLE);
@@ -414,6 +431,7 @@ static void updateStatus() {
         lv_label_set_text(S.name, settings.driverNumber ? "Loading…" : "Pick a driver");
         lv_label_set_text(S.team, "Hold the screen for Settings");
     }
+    updateCardsBar();   // the owner's name may have changed
     // Headlines follow the chosen driver and team (see fetchNews).
     lv_label_set_text(S.latest, haveDriver ? ("NEWS · " + upper(d.last)).c_str() : "LATEST");
 
@@ -628,6 +646,187 @@ static void engineEvent(lv_event_t *e) {
         if (d) { strlcpy(last, d->last, sizeof(last)); eng = engineFor(d->teamId); }
     }
     if (eng) openEngine(eng, upper(last).c_str());
+}
+
+// ---------------------------------------------------------------- card collection screen
+
+static lv_obj_t *scrCards;
+static int cardsSel = -1;            // collector shown (-1 = pick the screen's owner)
+static uint32_t cardsShownVersion;
+
+static void onCardsBack(lv_event_t *) { uiShowStatus(); }
+static void openCards();
+
+static String dollars(float v) {
+    char b[24];
+    if (v >= 1000) snprintf(b, sizeof(b), "$%d,%03d", (int)v / 1000, (int)v % 1000);
+    else snprintf(b, sizeof(b), "$%.2f", v);
+    return b;
+}
+
+// Team names as the sheet's drop-down spells them -> stripe colour.
+static uint32_t cardTeamColour(const char *team) {
+    for (const auto &n : TEAM_NEWS_NAMES)
+        for (const char *name : n.names)
+            if (name && !strcasecmp(name, team)) return teamStripe(n.id);
+    return 0x5A5A5A;
+}
+
+// Which collector belongs to this display: the one named like "Name on screen".
+static int cardsOwnerIndex() {
+    for (int i = 0; i < cards.collectors; i++)
+        if (settings.ownerName[0] && !strcasecmp(cards.who[i].name, settings.ownerName)) return i;
+    return -1;
+}
+
+// The bar on the status screen: this display owner's collection, or the family's.
+static void updateCardsBar() {
+    if (!S.cardsBar) return;
+    if (!settings.cardsSheet[0]) { lv_obj_add_flag(S.cardsBar, LV_OBJ_FLAG_HIDDEN); return; }
+    lv_obj_remove_flag(S.cardsBar, LV_OBJ_FLAG_HIDDEN);
+    char buf[96];
+    {
+        Lock l;
+        int me = cardsOwnerIndex();
+        if (cards.collectors == 0)
+            strlcpy(buf, cards.error[0] ? cards.error : "Loading the card sheet…", sizeof(buf));
+        else if (me >= 0) {
+            const Collector &c = cards.who[me];
+            snprintf(buf, sizeof(buf), "%d card%s · %s", c.cards, c.cards == 1 ? "" : "s", dollars(c.value).c_str());
+        } else {
+            int n = 0; float v = 0;
+            for (int i = 0; i < cards.collectors; i++) { n += cards.who[i].cards; v += cards.who[i].value; }
+            snprintf(buf, sizeof(buf), "Family · %d cards · %s", n, dollars(v).c_str());
+        }
+    }
+    lv_label_set_text(S.cardsLbl, buf);
+}
+
+static void cardsTabEvent(lv_event_t *e) {
+    cardsSel = (int)(intptr_t)lv_event_get_user_data(e);
+    openCards();
+}
+
+static lv_obj_t *moneyTile(lv_obj_t *parent, int x, int w, const char *label, const String &value, uint32_t colour) {
+    lv_obj_t *c = box(parent, x, 128, w, 58, 0x1C1C1C, 10);
+    spaced(text(c, &F_SMALL, 0x8A8A8A, 12, 7, label), 1);
+    text(c, &F_LARGE, colour, 12, 25, value.c_str(), w - 20);
+    return c;
+}
+
+// One card: team stripe, driver, set and number, parallel, value.
+static void cardRow(lv_obj_t *list, const CardRow &c) {
+    lv_obj_t *row = lv_obj_create(list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, lv_pct(100), SY(62));
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    box(row, 0, 0, 752, 1, 0x2A2A2A);
+    box(row, 0, 10, 6, 42, cardTeamColour(c.team), 3);
+    char buf[96];
+    if (c.qty > 1) snprintf(buf, sizeof(buf), "%s  ×%d", c.driver[0] ? c.driver : c.team, c.qty);
+    else strlcpy(buf, c.driver[0] ? c.driver : c.team, sizeof(buf));
+    oneLine(text(row, &F_BODY, 0xFFFFFF, 18, 8, buf, 400));
+    snprintf(buf, sizeof(buf), "%s %s%s%s%s%s", c.year, c.product, c.number[0] ? " · #" : "", c.number,
+             c.category[0] ? " · " : "", c.category);
+    oneLine(text(row, &F_SMALL, 0x9A9A9A, 18, 36, buf, 400));
+    snprintf(buf, sizeof(buf), "%s%s%s", c.parallel[0] ? c.parallel : "Base",
+             c.grade[0] && strcasecmp(c.grade, "Raw") ? " · " : "", c.grade[0] && strcasecmp(c.grade, "Raw") ? c.grade : "");
+    oneLine(text(row, &F_SMALL, 0xD8D8D8, 430, 22, buf, 190));
+    lv_obj_t *v = text(row, &F_LARGE, c.value > 0 ? 0xFFFFFF : 0x6A6A6A, 0, 15, c.value > 0 ? dollars(c.value).c_str() : "—");
+    lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -SX(8), SY(15));
+}
+
+static void openCards() {
+    const TeamTheme &t = S.theme;
+    {   // more than an hour old: fetch a fresh copy (the screen redraws when it arrives)
+        Lock l;
+        if (cards.updatedAt && time(nullptr) - cards.updatedAt > 3600) app.cardsRequested = true;
+    }
+    lv_obj_t *s = newScreen(0x111111);
+    lv_obj_t *hdr = box(s, 0, 0, 800, 64, 0x1C1C1C);
+    box(s, 0, 64, 800, 3, t.accent);
+    button(hdr, 16, 8, 48, 48, LV_SYMBOL_LEFT, 0x2A2A2A, 0xFFFFFF, onCardsBack, nullptr, &F_ICON);
+    spaced(text(hdr, &F_SMALL, t.highlight, 80, 24, "TOPPS F1 CARD COLLECTION"));
+    lv_obj_t *upd = text(hdr, &F_SMALL, 0x8A8A8A, 0, 24, "");
+    lv_obj_align(upd, LV_ALIGN_TOP_RIGHT, -SX(20), SY(24));
+
+    // Copy out what we show, so the network task isn't held up while the rows are built.
+    static const int SHOW = 120;   // most valuable first; LVGL gets slow with many more rows
+    static CardRow *rows = nullptr;
+    if (!rows) rows = (CardRow *)heap_caps_malloc(sizeof(CardRow) * MAX_CARDS, MALLOC_CAP_SPIRAM);
+    int count = 0, n = 0;
+    Collector c{};
+    char names[MAX_COLLECTORS][24];
+    char err[64];
+    {
+        Lock l;
+        cardsShownVersion = cards.version;
+        n = cards.collectors;
+        if (cardsSel < 0 || cardsSel >= n) cardsSel = max(0, cardsOwnerIndex());
+        for (int i = 0; i < n; i++) strlcpy(names[i], cards.who[i].name, sizeof(names[i]));
+        if (n && rows) {
+            c = cards.who[cardsSel];
+            count = c.count;
+            memcpy(rows, c.rows, sizeof(CardRow) * count);
+        }
+        strlcpy(err, cards.error, sizeof(err));
+        if (cards.updatedAt) lv_label_set_text(upd, ("Updated " + fmtAgo(cards.updatedAt)).c_str());
+    }
+
+    if (!n) {
+        lv_obj_t *m = text(s, &F_BODY, 0xD8D8D8, 40, 200,
+                           err[0] ? err : "Loading the card sheet…", 720);
+        lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
+    } else {
+        // Collector tabs
+        int tw = min(180, 760 / n);
+        for (int i = 0; i < n; i++) {
+            bool on = i == cardsSel;
+            uint32_t a = t.accent;
+            int lum = ((a >> 16 & 0xFF) * 3 + (a >> 8 & 0xFF) * 6 + (a & 0xFF)) / 10;   // dark text on light colours
+            button(s, 20 + i * tw, 76, tw - 8, 42, names[i], on ? a : 0x2A2A2A, on && lum > 150 ? 0x111111 : 0xFFFFFF,
+                   cardsTabEvent, (void *)(intptr_t)i, &F_BODY);
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", c.cards);
+        moneyTile(s, 20, 178, "CARDS", buf, 0xFFFFFF);
+        moneyTile(s, 210, 178, "PAID", dollars(c.paid), 0xFFFFFF);
+        moneyTile(s, 400, 178, "WORTH NOW", dollars(c.value), t.highlight);
+        float gain = c.value - c.paid;
+        moneyTile(s, 590, 190, gain >= 0 ? "UP" : "DOWN", dollars(fabsf(gain)), gain >= 0 ? 0x3DDC84 : 0xFF5A5A);
+
+        lv_obj_t *list = lv_obj_create(s);
+        lv_obj_remove_style_all(list);
+        lv_obj_set_pos(list, SX(20), SY(196));
+        lv_obj_set_size(list, SX(760), SY(280));
+        lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+        lv_obj_set_style_width(list, SX(4), LV_PART_SCROLLBAR);
+        lv_obj_set_style_bg_color(list, lv_color_hex(t.highlight), LV_PART_SCROLLBAR);
+        lv_obj_set_style_bg_opa(list, LV_OPA_70, LV_PART_SCROLLBAR);
+        if (!count) {
+            text(list, &F_BODY, 0x9A9A9A, 0, 20, "No cards on this tab yet.");
+        } else {
+            std::vector<int> order(count);
+            for (int i = 0; i < count; i++) order[i] = i;
+            std::sort(order.begin(), order.end(), [](int a, int b) {
+                if (rows[a].value != rows[b].value) return rows[a].value > rows[b].value;
+                return strcasecmp(rows[a].driver, rows[b].driver) < 0;
+            });
+            for (int i = 0; i < count && i < SHOW; i++) cardRow(list, rows[order[i]]);
+            if (count > SHOW) {
+                snprintf(buf, sizeof(buf), "+ %d more in the sheet", count - SHOW);
+                text(list, &F_SMALL, 0x8A8A8A, 0, 0, buf);
+            }
+        }
+    }
+
+    lv_obj_t *old = scrCards;
+    scrCards = s;
+    lv_screen_load(s);
+    if (old) lv_obj_delete(old);
 }
 
 // ---------------------------------------------------------------- race details screen
@@ -1897,6 +2096,21 @@ static void onOpenF1(lv_event_t *) {
         });
     }, "Only needed for live timing during races (paid OpenF1 plan). Leave empty to skip.");
 }
+static void cardsSheetDone(const char *v) {
+    char id[sizeof(settings.cardsSheet)] = "";
+    if (v[0] && !cardsSheetId(v, id, sizeof(id))) {
+        openTextEntry("Card sheet link or id", v, false, scrSettings, cardsSheetDone,
+                      "That doesn't look like a Google Sheet link. Leave it empty to turn Cards off.");
+        return;
+    }
+    strlcpy(settings.cardsSheet, id, sizeof(settings.cardsSheet));
+    settingsSave();
+    openSettings();
+}
+static void onCardsSheet(lv_event_t *) {
+    openTextEntry("Card sheet link or id", settings.cardsSheet, false, scrSettings, cardsSheetDone,
+                  "The sheet's link (Share > Anyone with the link: Viewer). Leave empty to hide Cards.");
+}
 static void onSettingsBack(lv_event_t *) { uiShowStatus(); }
 
 static lv_obj_t *rightDropdown(lv_obj_t *row, const char *opts, int sel, lv_event_cb_t cb, int w = 300) {
@@ -1924,6 +2138,25 @@ static lv_obj_t *rightButton(lv_obj_t *row, const char *label, lv_event_cb_t cb,
     lv_obj_t *b = button(row, 0, 0, w, 48, label, 0x2A2A2A, 0xFFFFFF, cb, nullptr, &F_BODY);
     lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
     return b;
+}
+
+// Reset to new: wipes every setting and the saved Wi-Fi, then restarts into first-time setup.
+// Two taps, so a stray touch can't do it.
+static uint32_t resetArmedAt;
+static void onFactoryReset(lv_event_t *e) {
+    lv_obj_t *b = (lv_obj_t *)lv_event_get_target(e);
+    if (!resetArmedAt || millis() - resetArmedAt > 5000) {
+        resetArmedAt = millis();
+        lv_label_set_text(lv_obj_get_child(b, 0), "Tap again");
+        lv_obj_set_style_bg_color(b, lv_color_hex(0xB00020), 0);
+        return;
+    }
+    Serial.println("[reset] wiping settings and Wi-Fi, restarting as new");
+    WiFi.disconnect(true, true);   // also clears the network the Wi-Fi chip remembers
+    esp_wifi_restore();
+    delay(300);
+    nvs_flash_erase();
+    esp_restart();
 }
 
 static void openSettings() {
@@ -2004,6 +2237,10 @@ static void openSettings() {
     r = settingsRow("Test mode: replay last race", "Plays the end of the most recent race as if it were live");
     rightSwitch(r, settings.replayMode, onReplay);
 
+    r = settingsRow("Card collection sheet", settings.cardsSheet[0] ? "Google Sheet set · tap the Cards bar to see it"
+                                                                    : "Not set · add the family's Google Sheet link");
+    rightButton(r, settings.cardsSheet[0] ? "Change" : "Add sheet", onCardsSheet);
+
     r = settingsRow("Live timing account", settings.openf1User[0] ? settings.openf1User : "Not set · results and replay still work");
     rightButton(r, settings.openf1User[0] ? "Change" : "Add account", onOpenF1);
 
@@ -2019,6 +2256,10 @@ static void openSettings() {
     // Why the display last restarted: crash, freeze, power dip or plain power-on.
     r = settingsRow("Last restart");
     text(r, &F_SMALL, bootUnexpected(bootLast().reason) ? 0xFFB020 : 0xA8A8A8, 0, 30, bootSummary().c_str(), 736);
+
+    resetArmedAt = 0;
+    r = settingsRow("Reset to new", "Erases every setting and the Wi-Fi, then starts first-time setup");
+    rightButton(r, "Reset", onFactoryReset);
 
     lv_obj_t *old = scrSettings;
     scrSettings = s;
@@ -2137,6 +2378,16 @@ void uiTick() {
     if (sectorsOpen && millis() - lastMapFrame >= 100) { lastMapFrame = millis(); sectorsFrame(); }
     static uint32_t lastIndicator = 0;
     if (millis() - lastIndicator > 1000) { lastIndicator = millis(); updateIndicator(); }
+    {
+        static uint32_t seenCards = UINT32_MAX;
+        uint32_t cv;
+        { Lock l; cv = cards.version; }
+        if (cv != seenCards) {
+            seenCards = cv;
+            updateCardsBar();
+            if (scrCards && lv_screen_active() == scrCards && cv != cardsShownVersion) openCards();
+        }
+    }
     static uint32_t lastPics = 0;
     if (millis() - lastPics > 250) { lastPics = millis(); driverPicsTick(); }
     // Race details arrived or changed while the race screen is open: redraw it.
@@ -2148,7 +2399,7 @@ void uiTick() {
     // After a minute without a touch: close an open story, and scroll the headlines back to the top.
     if (lv_display_get_inactive_time(nullptr) > 60000) {
         if ((scrStory && lv_screen_active() == scrStory) || (scrRace && lv_screen_active() == scrRace) ||
-            (scrEngine && lv_screen_active() == scrEngine)) uiShowStatus();
+            (scrEngine && lv_screen_active() == scrEngine) || (scrCards && lv_screen_active() == scrCards)) uiShowStatus();
         else if (lv_screen_active() == scrStatus && lv_obj_get_scroll_y(S.newsList) > 0)
             lv_obj_scroll_to_y(S.newsList, 0, LV_ANIM_ON);
     }

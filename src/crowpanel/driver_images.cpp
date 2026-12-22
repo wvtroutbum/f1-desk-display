@@ -78,21 +78,16 @@ static size_t download(const String &url, uint8_t **out) {
     return got;
 }
 
-// Fetch one PNG and decode it to LVGL's ARGB8888 (B, G, R, A in memory). nullptr on failure.
-static uint8_t *fetchPng(const String &url, int *w, int *h) {
-    uint8_t *png;
-    size_t len = download(url, &png);
-    if (!len) return nullptr;
+// Decode a PNG held in memory to LVGL's ARGB8888 (B, G, R, A in memory). nullptr on failure.
+static uint8_t *decodePng(const uint8_t *png, size_t len, int *w, int *h) {
     lv_draw_buf_t *decoded = nullptr;
     unsigned uw = 0, uh = 0;
     unsigned err = lodepng_decode32((unsigned char **)&decoded, &uw, &uh, png, len);
-    free(png);
     if (err || !decoded) {
         Serial.printf("[images] PNG decode error %u\n", err);
         if (decoded) lv_draw_buf_destroy(decoded);
         return nullptr;
     }
-    // Copy out as tightly packed B, G, R, A (LVGL's ARGB8888) into our own PSRAM buffer.
     uint8_t *px = (uint8_t *)heap_caps_malloc((size_t)uw * uh * 4, MALLOC_CAP_SPIRAM);
     if (px) {
         for (unsigned y = 0; y < uh; y++) {
@@ -108,6 +103,16 @@ static uint8_t *fetchPng(const String &url, int *w, int *h) {
     return px;
 }
 
+// Fetch one PNG and decode it to LVGL's ARGB8888 (B, G, R, A in memory). nullptr on failure.
+static uint8_t *fetchPng(const String &url, int *w, int *h) {
+    uint8_t *png;
+    size_t len = download(url, &png);
+    if (!len) return nullptr;
+    uint8_t *px = decodePng(png, len, w, h);
+    free(png);
+    return px;
+}
+
 static int thisYear() {
     time_t now = time(nullptr);
     struct tm t;
@@ -115,8 +120,35 @@ static int thisYear() {
     return t.tm_year + 1900;
 }
 
+#if UI_LARGE
+// The 9" pictures are built into the firmware (board_build.embed_files in platformio.ini).
+#define ENGINE_PNG(n) \
+    extern const uint8_t _binary_assets_engines_##n##_9in_png_start[] asm("_binary_assets_engines_" #n "_9in_png_start"); \
+    extern const uint8_t _binary_assets_engines_##n##_9in_png_end[] asm("_binary_assets_engines_" #n "_9in_png_end");
+ENGINE_PNG(ferrari)
+ENGINE_PNG(honda)
+ENGINE_PNG(illustration)
+ENGINE_PNG(mercedes)
+struct BuiltIn { const char *name; const uint8_t *start, *end; };
+static const BuiltIn BUILT_IN[] = {
+    {"ferrari", _binary_assets_engines_ferrari_9in_png_start, _binary_assets_engines_ferrari_9in_png_end},
+    {"honda", _binary_assets_engines_honda_9in_png_start, _binary_assets_engines_honda_9in_png_end},
+    {"illustration", _binary_assets_engines_illustration_9in_png_start, _binary_assets_engines_illustration_9in_png_end},
+    {"mercedes", _binary_assets_engines_mercedes_9in_png_start, _binary_assets_engines_mercedes_9in_png_end},
+};
+#endif
+
 bool engineImageLoad(int driver, const char *image) {
     int w, h;
+#if UI_LARGE
+    for (const BuiltIn &b : BUILT_IN) {
+        if (strcmp(b.name, image)) continue;
+        uint8_t *px = decodePng(b.start, b.end - b.start, &w, &h);
+        if (px) publish(IMG_ENGINE, px, w, h, driver);
+        Serial.printf("[images] engine %s (built in): %s\n", image, px ? "ok" : "missing");
+        return px != nullptr;
+    }
+#endif
     uint8_t *px = fetchPng(String("https://raw.githubusercontent.com/" GITHUB_REPO "/main/assets/engines/") + image +
                            (UI_LARGE ? "-9in.png" : "-7in.png"), &w, &h);
     if (px) publish(IMG_ENGINE, px, w, h, driver);

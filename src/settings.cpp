@@ -1,5 +1,6 @@
 #include "settings.h"
 #include <Preferences.h>
+#include <nvs.h>
 #include <time.h>
 
 Settings settings;
@@ -33,7 +34,15 @@ void settingsLoad() {
     prefs.getString("of1p", settings.openf1Pass, sizeof(settings.openf1Pass));
     settings.radioMode = constrain(prefs.getInt("radio", 1), 0, 2);
     settings.radioVolume = constrain(prefs.getInt("radiovol", 40), 0, 100);
+    prefs.getString("cards", settings.cardsSheet, sizeof(settings.cardsSheet));
     prefs.end();
+#ifdef CARDS_SHEET_SEED
+    // A one-off local build can pass the sheet id so nobody types it on the
+    // touchscreen. The id itself never goes in the repo.
+    if (!settings.cardsSheet[0]) {
+        strlcpy(settings.cardsSheet, CARDS_SHEET_SEED, sizeof(settings.cardsSheet));
+    }
+#endif
     if (settings.tzIndex < 0 || settings.tzIndex >= TIMEZONE_COUNT) settings.tzIndex = 0;
     settings.brightness = constrain(settings.brightness, 10, 100);
 }
@@ -51,6 +60,7 @@ void settingsSave() {
     prefs.putString("of1p", settings.openf1Pass);
     prefs.putInt("radio", settings.radioMode);
     prefs.putInt("radiovol", settings.radioVolume);
+    prefs.putString("cards", settings.cardsSheet);
     prefs.end();
 }
 
@@ -79,6 +89,11 @@ void wifiRemember(const char *ssid, const char *pass) {
 }
 
 bool wifiRecall(String &ssid, String &pass) {
+    // A new or wiped board has no "f1wifi" yet. Check quietly first: this runs often before
+    // Wi-Fi is set up, and Preferences logs an error every time it can't open the namespace.
+    nvs_handle_t h;
+    if (nvs_open("f1wifi", NVS_READONLY, &h) != ESP_OK) return false;
+    nvs_close(h);
     Preferences p;
     if (!p.begin("f1wifi", true)) return false;
     ssid = p.getString("ssid", "");

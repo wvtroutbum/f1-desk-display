@@ -8,6 +8,7 @@
 #include "circuits.h"
 #include "peers.h"
 #include "driver_images.h"
+#include "cards.h"
 #include "engines.h"
 #include <WiFi.h>
 #include <algorithm>
@@ -1259,6 +1260,7 @@ const char *liveTeamColour(int n) { return (n > 0 && n < 100) ? g_teamColour[n] 
 // Boards without the driver page pictures (the T-Display test board) get these do-nothing versions.
 __attribute__((weak)) bool driverImagesLoad(int, const char *, const char *) { return true; }
 __attribute__((weak)) bool engineImageLoad(int, const char *) { return true; }
+__attribute__((weak)) bool cardsFetch(const char *) { return true; }
 
 // The picture for the engine screen: which engine depends only on the driver's team.
 static bool fetchEngineImage() {
@@ -1313,6 +1315,8 @@ static bool fetchDriverImages() {
 
 static void netTask(void *) {
     uint32_t nextDrivers = 0, nextResult = 0, nextSchedule = 0, nextNews = 0, nextImages = 0, nextEngine = 0;
+    uint32_t nextCards = 0;
+    char cardsFor[sizeof(settings.cardsSheet)] = "";
     int imagesFor = 0;   // driver whose pictures are on screen
     bool lastReplaySetting = settings.replayMode;
     int lastDriver = settings.driverNumber;
@@ -1345,6 +1349,14 @@ static void netTask(void *) {
         if ((int32_t)(ms - nextResult) >= 0) nextResult = ms + (fetchLastRace() ? 10 : 1) * 60000UL;
         if ((int32_t)(ms - nextSchedule) >= 0) nextSchedule = ms + (fetchSchedule() ? 60 : 2) * 60000UL;
         if ((int32_t)(ms - nextNews) >= 0) nextNews = ms + (fetchNews() ? 15 : 2) * 60000UL;
+        // Card collections: every 3 hours, straight away when the sheet changes or the Cards screen asks.
+        if (strcmp(cardsFor, settings.cardsSheet) || app.cardsRequested) {
+            strlcpy(cardsFor, settings.cardsSheet, sizeof(cardsFor));
+            app.cardsRequested = false;
+            nextCards = 0;
+        }
+        if ((int32_t)(millis() - nextCards) >= 0)
+            nextCards = millis() + (cardsFetch(cardsFor) ? 180 : 10) * 60000UL;
 
         if ((int32_t)(millis() - g_nextSessionCheck) >= 0) {
             checkSession();
