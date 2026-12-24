@@ -7,6 +7,7 @@ touch, V3.0 board), with a 9" version for the **CrowPanel Advance 9.0" ESP32-P4*
 
 **Want to help?** Start with the [starter guide](docs/STARTER_GUIDE.md), then
 [how we work](CONTRIBUTING.md) and [how the firmware works](docs/ARCHITECTURE.md).
+Colton: your Racing Line Lab plan is in [docs/RACING_LINE_LAB_WATCH_MODE.md](docs/RACING_LINE_LAB_WATCH_MODE.md).
 
 ## What's on the screen
 
